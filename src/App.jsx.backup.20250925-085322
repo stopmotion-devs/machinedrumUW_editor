@@ -1,0 +1,913 @@
+import React, { useEffect, useMemo, useRef, useState } from "react";
+
+/**
+ * MACHINEDRUM SAMPLE BANK CREATOR/EDITOR
+ * - Edit window font = homepage font (global inherit)
+ * - Trims persist across multiple drags; no auto-reset
+ * - Handle alignment: bottom corners of waveform bg
+ * - Modal closes only via Close or Esc
+ * - LCD Orange opacity: Home 80%, Edit 75%
+ */
+
+const PALETTE = {
+  brushedSilver: "#C9C9C7",
+  darkCharcoal: "#3A3A3A",
+  accentRed: "#E23C2E",
+  lcdOrangeRed80: "rgba(255,59,29,0.80)", // Home tiles
+  lcdOrangeRed75: "rgba(255,59,29,0.75)", // Edit window
+  offWhite: "#EDEBE7",
+  slate: "#3A3A3A",
+};
+
+const CSS = `
+  :root{
+    --page-m: 12px;
+    --page-pad: 16px;
+    --gap: 12px;
+    --frame-max-w: 1760px;
+
+    --silver: ${PALETTE.brushedSilver};
+    --silver-r: 201; --silver-g: 201; --silver-b: 199;
+    --charcoal: ${PALETTE.darkCharcoal};
+    --charcoal-45: rgba(58,58,58,0.45);
+    --accent-red: ${PALETTE.accentRed};
+    --off-white: ${PALETTE.offWhite};
+    --slate: ${PALETTE.slate};
+
+    --title: 22px;
+    --sub: 13px;
+    --ram: 12px;
+
+    --slotLabel: 11px;
+    --slotHeadH: 26px;
+
+    --btnRowH: 30px;
+    --btnFont: 12px;
+
+    --ctrlH: 34px;
+    --ctrlFont: 13px;
+
+    --waveTop: 28px;
+    --waveSides: 16px;
+    --waveBottom: 28px;
+  }
+
+  *{ box-sizing:border-box; }
+  html, body, #root{ height:100%; }
+  body{
+    margin:0;
+    background:#fff;
+    color:var(--charcoal);
+    font-family: ui-sans-serif,-apple-system,Segoe UI,Roboto,Helvetica,Arial,"Apple Color Emoji","Segoe UI Emoji";
+    overflow-x:hidden;
+  }
+  .app{ min-height:100vh; display:grid; grid-template-rows:auto 1fr; overflow:hidden; }
+
+  /* Header (full-bleed) */
+  .app-header{
+    background:var(--silver);
+    border-bottom:1px solid var(--charcoal-45);
+    padding:10px 0;
+    width:100vw;
+    margin-left:calc(50% - 50vw);
+    margin-right:calc(50% - 50vw);
+  }
+  .header-inner{
+    width:min(calc(100vw - 24px), var(--frame-max-w));
+    margin:0 auto;
+    padding:0 var(--page-pad);
+    display:grid;
+    grid-template-columns:minmax(0,1fr) auto;
+    align-items:center; gap:12px;
+  }
+  .title-wrap{ display:flex; flex-direction:column; gap:6px; min-width:0; }
+  .title{
+    font-size:var(--title); font-weight:800; letter-spacing:.2px;
+    text-transform:uppercase; color:var(--slate);
+    white-space:nowrap; overflow:hidden; text-overflow:ellipsis; line-height:1.15;
+  }
+  .sub{ font-size:var(--sub); line-height:1.25; color:var(--slate); }
+  .ram{
+    width:clamp(240px, 28vw, 360px);
+    height:26px; background:var(--charcoal);
+    position:relative; overflow:hidden; border-radius:4px; flex:0 0 auto;
+  }
+  .ram > .fill{ position:absolute; inset:0 auto 0 0; width:0%; background:var(--accent-red); }
+  .ram > .txt{ position:absolute; inset:0; display:grid; place-items:center; color:#fff; font-weight:800; font-size:var(--ram); }
+  @media (max-width: 1700px){
+    .header-inner{ grid-template-columns:1fr; row-gap:8px; }
+    .ram{ width:clamp(220px, 60vw, 360px); }
+  }
+
+  /* Page + grid (locked layout) */
+  .page{
+    width:min(calc(100vw - 24px), var(--frame-max-w));
+    margin:var(--page-m) auto;
+    padding:var(--page-pad);
+    background:#fff;
+    display:flex; align-items:stretch; justify-content:stretch;
+    overflow:hidden;
+    box-shadow:0 10px 30px rgba(0,0,0,0.08);
+    container-type:inline-size; container-name:page;
+  }
+  .grid{
+    width:100%; height:100%;
+    display:grid;
+    grid-template-columns:repeat(12, minmax(0,1fr));
+    grid-template-rows:repeat(4, minmax(0,1fr));
+    gap:var(--gap);
+  }
+
+  .slot{
+    border:1px solid var(--slate);
+    background:#fff;
+    display:grid;
+    grid-template-rows: var(--slotHeadH) 1fr calc(var(--btnRowH) + 12px);
+    min-width:0; min-height:0; overflow:hidden; border-radius:0;
+  }
+  .slot-head{
+    background:var(--slate); color:#fff;
+    display:flex; align-items:center; justify-content:center;
+    font-family: ui-monospace,SFMono-Regular,Menlo,Consolas,"Liberation Mono",monospace;
+    font-size:var(--slotLabel); font-weight:700; letter-spacing:.4px;
+    border-bottom:1px solid var(--charcoal-45);
+  }
+  .slot-body{ min-height:0; min-width:0; padding:6px; display:flex; align-items:center; justify-content:center; }
+  .drop-panel{
+    width:100%; height:100%;
+    background: var(--off-white);
+    border:2px dotted rgba(58,58,58,0.9);
+    display:flex; align-items:center; justify-content:center;
+    cursor:pointer; user-select:none; position:relative; padding:0;
+  }
+  .drop-panel.loaded{ background: ${PALETTE.lcdOrangeRed80}; } /* Home: 80% */
+  .drop-text{ text-transform:uppercase; font-weight:800; letter-spacing:.6px; color:var(--slate); white-space:nowrap; line-height:1; font-size:12px; }
+  .miniwave{ position:absolute; inset:0; width:100%; height:100%; }
+  .miniwave canvas{ width:100%; height:100%; display:block; }
+
+  .slot-btns{ display:grid; grid-template-columns:1fr 1fr; gap:8px; padding:6px 10px 10px 10px; background:#fff; }
+  .btn{
+    height:calc(var(--btnRowH) - 2px);
+    background:var(--off-white);
+    border:1px solid rgba(47,58,72,.55);
+    display:flex; align-items:center; justify-content:center;
+    font-size:var(--btnFont); font-weight:700; letter-spacing:.6px; text-transform:uppercase;
+    color:var(--slate); cursor:pointer; border-radius:0; min-width:0;
+  }
+  .btn:disabled{ opacity:.5; cursor:not-allowed; }
+  .btn:active{ transform:translateY(1px); }
+
+  /* ===== Modal ===== */
+  .modal-backdrop{
+    position:fixed; inset:0; background:rgba(0,0,0,0.5);
+    display:flex; align-items:center; justify-content:center;
+    /* don't close on click; only Esc or Close button */
+  }
+  .modal{
+    width:min( calc(100vw - 48px), 1400px );
+    max-height: calc(100vh - 48px);
+    background:#fff; border:1px solid var(--slate);
+    display:grid; grid-template-rows:auto auto 1fr auto; gap:12px;
+    padding:0; overflow:hidden;
+    font-family: inherit; /* exact same font as homepage */
+  }
+  .modal *{ font-family: inherit; } /* ensure full inheritance */
+
+  .modal-head{
+    background:var(--slate); color:${PALETTE.offWhite};
+    display:flex; align-items:center; justify-content:space-between; gap:12px;
+    padding:10px 14px; border-bottom:1px solid rgba(0,0,0,.2); font-weight:800;
+  }
+  .modal-body{ padding:12px 14px 0 14px; display:flex; flex-direction:column; gap:10px; color:var(--slate); }
+  .modal-row{ display:flex; flex-wrap:wrap; gap:10px; align-items:center; color:var(--slate); font-size:var(--ctrlFont); }
+  .control{ display:flex; align-items:center; gap:8px; background:${PALETTE.offWhite}; border:1px solid var(--slate); padding:0 8px; color:var(--slate); height: var(--ctrlH); }
+  .control label{ font-weight:800; }
+  .control select, .control input[type="text"]{ height: calc(var(--ctrlH) - 10px); }
+  .name-input{ flex:1; border:1px solid var(--slate); padding:0 8px; color:var(--slate); background:#fff; height: var(--ctrlH); }
+
+  .canvas-wrap{ position:relative; background:${PALETTE.offWhite}; border:1px solid var(--slate); height:480px; margin:0 14px 12px 14px; }
+  .wave{
+    position:absolute;
+    top: var(--waveTop);
+    right: var(--waveSides);
+    bottom: var(--waveBottom);
+    left: var(--waveSides);
+    background:${PALETTE.lcdOrangeRed75}; /* Edit: 75% */
+    border:1px solid var(--slate);
+    cursor: grab;
+  }
+  .wave.dragging{ cursor:grabbing; }
+  .wave canvas{ width:100%; height:100%; display:block; }
+
+  /* Playhead + LEFT tail (position via CSS var --p) */
+  .playhead, .playtail{
+    position:absolute;
+    top: var(--waveTop);
+    bottom: var(--waveBottom);
+    pointer-events:none;
+  }
+  .playhead{
+    width:2px; background:${PALETTE.accentRed};
+    left: calc(var(--waveSides) + (100% - (2 * var(--waveSides))) * var(--p));
+  }
+  .playtail{
+    width:35px;
+    left: calc(var(--waveSides) + (100% - (2 * var(--waveSides))) * var(--p));
+    transform: translateX(-35px); /* tail on the LEFT */
+    background: linear-gradient(to right,
+      rgba(var(--silver-r),var(--silver-g),var(--silver-b),0.0) 0%,
+      rgba(var(--silver-r),var(--silver-g),var(--silver-b),0.70) 100%
+    );
+  }
+
+  /* Trim handles: align to bottom corners of waveform rect; rotated 180° */
+  .handle{
+    position:absolute; width:0; height:0; user-select:none; cursor:ew-resize;
+    /* anchor: top-left/right of the handle equals bottom-left/right of waveform bg */
+    transform: rotate(180deg); transform-origin: 50% 50%;
+    border-top: 8px solid transparent;
+    border-bottom: 8px solid transparent;
+  }
+  .handle-start{
+    left: var(--waveSides);
+    bottom: var(--waveBottom);
+    border-right: 12px solid var(--slate); /* ▶ (visually flipped by rotate) */
+  }
+  .handle-end{
+    right: var(--waveSides);
+    bottom: var(--waveBottom);
+    border-left: 12px solid var(--slate);  /* ◀ (visually flipped by rotate) */
+  }
+
+  .modal-actions{ display:flex; justify-content:space-between; gap:10px; padding:0 14px 14px 14px; }
+  .btn-ghost{ background:#fff; border:1px solid var(--slate); color:var(--slate); font-weight:700; padding:8px 12px; }
+  .btn-primary{ background:${PALETTE.accentRed}; color:#fff; border:none; font-weight:800; padding:8px 12px; }
+`;
+
+/* ============================== Audio utils ============================== */
+
+let sharedAudioCtx = null;
+let sharedSource = null;
+let currentSlotPlaying = -1;
+
+function ensureCtx(){
+  if (!sharedAudioCtx) sharedAudioCtx = new (window.AudioContext || window.webkitAudioContext)();
+  return sharedAudioCtx;
+}
+function stopAllAudio(){
+  if (sharedSource) { try{ sharedSource.stop(); }catch{} sharedSource=null; }
+  currentSlotPlaying = -1;
+}
+
+function stereoToMonoFloat32(chL, chR) {
+  const n = Math.min(chL.length, chR.length);
+  const out = new Float32Array(n);
+  for (let i=0;i<n;i++) out[i] = 0.5*(chL[i] + chR[i]);
+  return out;
+}
+function resampleLinear(source, srcRate, dstRate) {
+  if (srcRate === dstRate) return source;
+  const ratio = srcRate / dstRate;
+  const outLen = Math.floor(source.length / ratio);
+  const out = new Float32Array(outLen);
+  for (let i=0;i<outLen;i++){
+    const idx = i * ratio;
+    const i0 = Math.floor(idx);
+    const frac = idx - i0;
+    const v0 = source[i0] || 0;
+    const v1 = source[i0+1] || 0;
+    out[i] = v0 + (v1 - v0) * frac;
+  }
+  return out;
+}
+function highpassIIR(input, cutoff, sampleRate) {
+  const RC = 1/(2*Math.PI*cutoff), dt = 1/sampleRate, alpha = RC/(RC+dt);
+  let y1=0, x1=0;
+  const out = new Float32Array(input.length);
+  for (let i=0;i<input.length;i++){
+    const x = input[i];
+    const y = alpha * (y1 + x - x1);
+    out[i]=y; y1=y; x1=x;
+  }
+  return out;
+}
+function normalizeToPeak(input, peakDb=-0.5){
+  let peak=0;
+  for (let i=0;i<input.length;i++) peak = Math.max(peak, Math.abs(input[i]));
+  if (peak === 0) return input;
+  const scale = Math.pow(10, peakDb/20) / peak;
+  const out = new Float32Array(input.length);
+  for (let i=0;i<input.length;i++) out[i] = input[i] * scale;
+  return out;
+}
+function doubleSpeed(x){
+  const n = Math.floor(x.length / 2);
+  const y = new Float32Array(n);
+  for (let i=0;i<n;i++){
+    const a = x[2*i] || 0, b = x[2*i+1] || 0;
+    y[i] = 0.5*(a+b);
+  }
+  return y;
+}
+function runExportPipelinePreview(mono, sr, opts){
+  let out = mono;
+  out = highpassIIR(out, 30, sr);
+  if (opts?.x2) out = doubleSpeed(out);
+  if (opts?.normalize !== false) out = normalizeToPeak(out, -0.5);
+  const targetSR = (opts?.rate === 22050) ? 22050 : 44100;
+  out = resampleLinear(out, sr, targetSR);
+  return { data: out, sampleRate: targetSR };
+}
+
+/* ============================== App state ============================== */
+
+const emptySlot = () => ({
+  name: "",
+  fileName: "",
+  rawData: null,
+  rawSR: 44100,
+  opts: { normalize: true, rate: 44100, x2: false },
+});
+
+export default function App(){
+  const [slots, setSlots] = useState(()=> Array.from({ length: 48 }, emptySlot));
+  const [editing, setEditing] = useState({ open:false, index:-1 });
+
+  const ram = useMemo(()=>{
+    let totalSec = 0;
+    for (const s of slots){
+      if (!s.rawData) continue;
+      const secs = s.rawData.length / (s.rawSR || 44100);
+      totalSec += secs / (s.opts?.x2 ? 2 : 1);
+    }
+    const bytes = Math.ceil(totalSec * 44100 * 1.5);
+    const mb = bytes / (1024*1024);
+    const pct = Math.min(1, mb / 2.5);
+    return { mb: mb.toFixed(2), pct };
+  }, [slots]);
+
+  useEffect(()=>{
+    const el = document.querySelector(".ram .fill");
+    if (el) el.style.width = `${ram.pct*100}%`;
+  }, [ram]);
+
+  function toggleSlotPlay(i){
+    const s = slots[i];
+    if (!s?.rawData) return;
+    const ctx = ensureCtx();
+
+    stopAllAudio();
+    const preview = runExportPipelinePreview(s.rawData, s.rawSR || 44100, s.opts || {rate:44100});
+    const buf = ctx.createBuffer(1, preview.data.length, preview.sampleRate);
+    buf.copyToChannel(preview.data, 0);
+    const src = ctx.createBufferSource();
+    src.buffer = buf;
+    src.connect(ctx.destination);
+    src.onended = ()=> stopAllAudio();
+    src.start();
+    sharedSource = src;
+    currentSlotPlaying = i;
+  }
+
+  function openEdit(i){
+    if (!slots[i].rawData) return;
+    setEditing({ open:true, index:i });
+  }
+  function closeEdit(){
+    stopAllAudio();
+    setEditing({ open:false, index:-1 });
+  }
+  function onCommitEdits(i, next){
+    setSlots(prev=>{
+      const ns = [...prev];
+      ns[i] = { ...ns[i], ...next };
+      return ns;
+    });
+    closeEdit();
+  }
+
+  return (
+    <div className="app">
+      <style>{CSS}</style>
+
+      <div className="app-header">
+        <div className="header-inner">
+          <div className="title-wrap">
+            <div className="title">MACHINEDRUM SAMPLE BANK CREATOR/EDITOR</div>
+            <div className="sub">
+              Click DROP SAMPLE to load • Click a loaded waveform to play/stop (single playback) • Edit for trimming by handles (zero-cross snap, ⌘ to override), scrubbing, x2, normalize, and sample rate
+            </div>
+          </div>
+          <div style={{display:"flex",alignItems:"center",gap:12,justifyContent:"flex-end"}}>
+            <div className="ram" aria-label="Machinedrum RAM usage">
+              <div className="fill" />
+              <div className="txt">RAM: {ram.mb} / 2.5 MB</div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div className="page">
+        <div className="grid">
+          {slots.map((slot, i)=>(
+            <HomeSlot
+              key={i}
+              index={i}
+              slot={slot}
+              onLoad={(files)=>loadIntoSlot(i, files, setSlots)}
+              onEdit={()=>openEdit(i)}
+              onPlay={()=>toggleSlotPlay(i)}
+            />
+          ))}
+        </div>
+      </div>
+
+      {editing.open && (
+        <EditModal
+          slotIndex={editing.index}
+          slot={slots[editing.index]}
+          onClose={closeEdit}
+          onCommit={onCommitEdits}
+        />
+      )}
+    </div>
+  );
+}
+
+/* ============================== Home Slot ============================== */
+
+function HomeSlot({ index, slot, onLoad, onEdit, onPlay }){
+  const num = String(index + 1).padStart(2, "0");
+  const inputRef = useRef(null);
+  const miniRef = useRef(null);
+
+  function clickLoad(){ inputRef.current?.click(); }
+
+  function drawMini(){
+    const wrap = miniRef.current;
+    if (!wrap) return;
+    wrap.innerHTML = "";
+    if (!slot.rawData) return;
+
+    const data = runExportPipelinePreview(
+      slot.rawData, slot.rawSR || 44100, slot.opts || { rate:44100 }
+    ).data;
+
+    const W = Math.max(40, Math.floor(wrap.clientWidth));
+    const H = Math.max(24, Math.floor(wrap.clientHeight));
+    const dpr = Math.max(1, Math.floor(window.devicePixelRatio || 1));
+
+    const canvas = document.createElement("canvas");
+    canvas.style.width = "100%";
+    canvas.style.height = "100%";
+    canvas.width = W * dpr;
+    canvas.height = H * dpr;
+    wrap.appendChild(canvas);
+
+    const ctx = canvas.getContext("2d");
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+    drawWaveColumns(ctx, W, H, data, PALETTE.darkCharcoal);
+  }
+
+  useEffect(()=>{ drawMini(); /* eslint-disable-next-line */ }, [slot.rawData, slot.opts]);
+  useEffect(()=>{
+    const onResize = ()=> drawMini();
+    window.addEventListener("resize", onResize);
+    return ()=> window.removeEventListener("resize", onResize);
+  }, []);
+
+  function onDrop(e){
+    e.preventDefault();
+    const files = Array.from(e.dataTransfer.files || []);
+    if (files.length) onLoad(files);
+  }
+  function onPanelClick(){
+    if (slot.rawData) onPlay();
+    else clickLoad();
+  }
+
+  return (
+    <div className="slot" onDragOver={e=>e.preventDefault()} onDrop={onDrop}>
+      <div className="slot-head">SLOT #{num}</div>
+
+      <div className="slot-body">
+        <div
+          className={`drop-panel ${slot.rawData ? "loaded" : ""}`}
+          onClick={onPanelClick}
+          title={slot.rawData ? "Click to play/stop" : "Click to choose a file or drag & drop here"}
+        >
+          {slot.rawData ? (
+            <div className="miniwave" ref={miniRef} />
+          ) : (
+            <div className="drop-text">DROP SAMPLE</div>
+          )}
+        </div>
+      </div>
+
+      <div className="slot-btns">
+        <button className="btn" onClick={clickLoad}>LOAD</button>
+        <button className="btn" onClick={onEdit} disabled={!slot.rawData} title={!slot.rawData ? "Load a sample first" : "Edit this sample"}>EDIT</button>
+      </div>
+
+      <input
+        ref={inputRef}
+        type="file"
+        accept="audio/*,.wav,.aiff,.mp3"
+        multiple={false}
+        style={{display:"none"}}
+        onChange={e=>{
+          const files = Array.from(e.target.files || []);
+          if (files.length) onLoad(files);
+          e.currentTarget.value = "";
+        }}
+      />
+    </div>
+  );
+}
+
+/* ============================== File decode ============================== */
+
+async function decodeFileToMono(file){
+  const ctx = ensureCtx();
+  const arrayBuf = await file.arrayBuffer();
+  const buf = await ctx.decodeAudioData(arrayBuf);
+  let mono;
+  if (buf.numberOfChannels === 1) {
+    mono = buf.getChannelData(0).slice(0);
+  } else {
+    mono = stereoToMonoFloat32(buf.getChannelData(0), buf.getChannelData(1));
+  }
+  return { data: mono, sampleRate: buf.sampleRate };
+}
+function loadIntoSlot(slotIndex, files, setSlots){
+  const file = files[0];
+  if (!file) return;
+  decodeFileToMono(file).then(({data, sampleRate})=>{
+    setSlots(prev=>{
+      const ns = [...prev];
+      const s = { ...(ns[slotIndex] || emptySlot()) };
+      s.fileName = file.name;
+      s.rawData = data;
+      s.rawSR = sampleRate;
+      if (!s.opts) s.opts = { normalize:true, rate:44100, x2:false };
+      ns[slotIndex] = s;
+      return ns;
+    });
+  }).catch(()=> alert("Could not decode this audio file."));
+}
+
+/* ============================== Edit Modal (trim + scrub + play) ============================== */
+
+function EditModal({ slotIndex, slot, onClose, onCommit }){
+  const [name, setName] = useState(slot.name || "");
+  const [opts, setOpts] = useState(slot.opts || { normalize:true, rate:44100, x2:false });
+
+  // selection (persist across multiple drags; no auto-reset)
+  const [start, setStart] = useState(0);
+  const [end, setEnd] = useState(slot.rawData ? slot.rawData.length : 0);
+
+  const [playhead, setPlayhead] = useState(NaN); // 0..1 when playing, NaN when idle
+
+  const canvasRef = useRef(null);
+  const waveDivRef = useRef(null);
+
+  const data = slot.rawData;
+  const sr = slot.rawSR || 44100;
+
+  // Initialize once per file
+  useEffect(()=>{
+    if (data && end === 0){
+      setStart(0);
+      setEnd(data.length);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [data]);
+
+  // Esc to close (only)
+  useEffect(()=>{
+    const onKey = (e)=>{ if (e.key === "Escape") onClose(); };
+    window.addEventListener("keydown", onKey);
+    return ()=> window.removeEventListener("keydown", onKey);
+  }, [onClose]);
+
+  // Draw selection
+  useEffect(()=>{
+    drawSelectionCanvas(canvasRef.current, data, start, end);
+  }, [data, start, end]);
+
+  /* ======= Zero-cross helper ======= */
+  function snapToZeroCross(idx, direction, forceFree=false){
+    if (!data || forceFree) return Math.max(0, Math.min(idx, data.length));
+    let bestIdx = idx;
+    let bestAbs = Math.abs(data[Math.max(0, Math.min(idx, data.length-1))] || 0);
+    const step = direction >= 0 ? 1 : -1;
+    const maxSteps = 1000;
+    for (let t=0; t<maxSteps; t++){
+      const i = idx + t*step;
+      if (i <= 1 || i >= data.length-2) break;
+      const a = data[i-1], b = data[i];
+      if ((a <= 0 && b >= 0) || (a >= 0 && b <= 0)){ bestIdx = i; break; }
+      const absV = Math.abs(data[i]);
+      if (absV < bestAbs){ bestAbs = absV; bestIdx = i; }
+    }
+    return Math.max(0, Math.min(bestIdx, data.length));
+  }
+
+  /* ======= Coordinate helpers ======= */
+  function sampleFromCanvasXFull(clientX){
+    const el = canvasRef.current;
+    if (!el || !data) return 0;
+    const rect = el.getBoundingClientRect();
+    const x = Math.max(0, Math.min(rect.width, clientX - rect.left));
+    const frac = x / rect.width;
+    return Math.floor(frac * data.length); // full file mapping for handles
+  }
+
+  /* ======= Drag logic ======= */
+  const dragRef = useRef({ mode:null, px0:0, start0:0, end0:0, moved:false, meta:false, lastX:0 });
+
+  function onStartHandleDown(e){
+    dragRef.current = { mode:"start", px0:e.clientX, start0:start, end0:end, moved:false, meta:e.metaKey, lastX:e.clientX };
+    e.preventDefault();
+  }
+  function onEndHandleDown(e){
+    dragRef.current = { mode:"end", px0:e.clientX, start0:start, end0:end, moved:false, meta:e.metaKey, lastX:e.clientX };
+    e.preventDefault();
+  }
+  function onWaveMouseDown(e){
+    if (!data) return;
+    const selLen = end - start;
+    if (selLen >= data.length) return; // no pan if entire file
+    waveDivRef.current?.classList.add("dragging");
+    dragRef.current = { mode:"pan", px0:e.clientX, start0:start, end0:end, moved:false, meta:e.metaKey, lastX:e.clientX };
+  }
+
+  function onMouseMove(e){
+    if (!dragRef.current.mode || !data) return;
+
+    const dx = e.clientX - dragRef.current.px0;
+    if (Math.abs(dx) > 2) dragRef.current.moved = true;
+
+    if (dragRef.current.mode === "pan"){
+      const rect = canvasRef.current.getBoundingClientRect();
+      const frac = dx / rect.width;
+      const deltaSamples = -Math.round(frac * (end - start)); // waveform moves with mouse
+      let ns = dragRef.current.start0 + deltaSamples;
+      let ne = dragRef.current.end0 + deltaSamples;
+      if (ns < 0){ ne -= ns; ns = 0; }
+      if (ne > data.length){
+        const over = ne - data.length;
+        ns -= over; ne = data.length;
+        if (ns<0){ ns=0; }
+      }
+      setStart(ns); setEnd(ne);
+      return;
+    }
+
+    if (dragRef.current.mode === "start"){
+      const rawIdx = sampleFromCanvasXFull(e.clientX);
+      const dir = e.clientX >= dragRef.current.lastX ? +1 : -1;
+      dragRef.current.lastX = e.clientX;
+      const idx = snapToZeroCross(rawIdx, dir, dragRef.current.meta);
+      const minGap = 32;
+      const clipped = Math.min(idx, end - minGap);
+      setStart(Math.max(0, clipped));
+      return;
+    }
+
+    if (dragRef.current.mode === "end"){
+      const rawIdx = sampleFromCanvasXFull(e.clientX);
+      const dir = e.clientX >= dragRef.current.lastX ? +1 : -1;
+      dragRef.current.lastX = e.clientX;
+      const idx = snapToZeroCross(rawIdx, dir, dragRef.current.meta);
+      const minGap = 32;
+      const clipped = Math.max(idx, start + minGap);
+      setEnd(Math.min(data.length, clipped));
+      return;
+    }
+  }
+
+  function onMouseUp(){
+    if (dragRef.current.mode === "pan"){
+      waveDivRef.current?.classList.remove("dragging");
+    }
+    dragRef.current.mode = null; // keep selection from last position
+  }
+
+  // Allow capture even if pointer exits the window — but do not close the modal
+  function onBackdropMouseLeave(){
+    if (dragRef.current.mode === "pan"){
+      waveDivRef.current?.classList.remove("dragging");
+    }
+    dragRef.current.mode = null;
+  }
+
+  /* Click-to-play selection (ignore if it was a drag) */
+  function onWaveClick(){
+    if (dragRef.current.moved) return;
+    togglePlay();
+  }
+
+  /* Play/Stop selection with moving playhead + LEFT silver tail */
+  function togglePlay(){
+    if (!data) return;
+    if (!Number.isNaN(playhead)){ // playing → stop
+      stopAllAudio();
+      setPlayhead(NaN);
+      return;
+    }
+    const st = Math.max(0, Math.min(start, end));
+    const en = Math.max(st+1, Math.min(end, data.length));
+    const region = data.slice(st, en);
+
+    const preview = runExportPipelinePreview(region, sr, opts);
+    const ctx = ensureCtx();
+    stopAllAudio();
+    const buf = ctx.createBuffer(1, preview.data.length, preview.sampleRate);
+    buf.copyToChannel(preview.data, 0);
+    const src = ctx.createBufferSource();
+    src.buffer = buf;
+    src.connect(ctx.destination);
+
+    const startT = ctx.currentTime;
+    const dur = preview.data.length / preview.sampleRate;
+
+    let raf = 0;
+    function tick(){
+      if (!sharedSource) return;
+      const t = ctx.currentTime - startT;
+      const p = Math.min(1, t/dur);
+      setPlayhead(p);
+      if (t < dur && sharedSource) raf = requestAnimationFrame(tick);
+    }
+    src.onended = ()=>{
+      cancelAnimationFrame(raf);
+      sharedSource=null; setPlayhead(NaN);
+    };
+
+    src.start();
+    sharedSource = src;
+    setPlayhead(0);
+    tick();
+  }
+
+  function doReset(){
+    if (!data) return;
+    setStart(0);
+    setEnd(data.length);
+    setPlayhead(NaN);
+    setOpts(o=>({ ...o, normalize:true, rate:44100, x2:false }));
+  }
+
+  const durSec = data ? (((end - start) / (opts.rate || sr)) / (opts.x2 ? 2 : 1)).toFixed(3) : "0.000";
+  const pVal = Number.isNaN(playhead) ? 0 : Math.max(0, Math.min(playhead, 1));
+
+  return (
+    <div
+      className="modal-backdrop"
+      onMouseMove={onMouseMove}
+      onMouseUp={onMouseUp}
+      onMouseLeave={onBackdropMouseLeave}
+    >
+      <div className="modal" onClick={(e)=>e.stopPropagation()}>
+        <div className="modal-head">
+          <div>EDIT — SLOT #{String(slotIndex+1).padStart(2,"0")}</div>
+          <div style={{opacity:.9, fontWeight:600}}>Press ESC to close</div>
+        </div>
+
+        <div className="modal-body">
+          <div className="modal-row" style={{gap:10}}>
+            <input
+              className="name-input"
+              value={name}
+              onChange={e=>setName(e.target.value)}
+              placeholder="Sample name (slot number added on export)"
+              title="Slot number is prefixed automatically on export"
+            />
+            <div className="control">
+              <label>Sample rate:</label>
+              <select
+                value={opts.rate}
+                onChange={e=>setOpts(o=>({...o, rate: parseInt(e.target.value,10)}))}
+                style={{border:"1px solid var(--slate)", background:"#fff", color:"var(--slate)"}}
+              >
+                <option value={44100}>44,100 Hz</option>
+                <option value={22050}>22,050 Hz (Lo-fi)</option>
+              </select>
+            </div>
+            <div className="control">
+              <label><input type="checkbox" checked={opts.normalize!==false} onChange={e=>setOpts(o=>({...o, normalize:e.target.checked}))}/> Normalize</label>
+            </div>
+            <div className="control">
+              <label><input type="checkbox" checked={!!opts.x2} onChange={e=>setOpts(o=>({...o, x2:e.target.checked}))}/> Double speed (x2)</label>
+            </div>
+            <div className="control" style={{gap:12}}>
+              <button className="btn" onClick={togglePlay} style={{height:"calc(var(--ctrlH) - 2px)", padding:"0 10px"}}>
+                {Number.isNaN(playhead) ? "PLAY" : "STOP"}
+              </button>
+              <div style={{fontWeight:800}}>Length: {durSec}s</div>
+            </div>
+          </div>
+        </div>
+
+        <div className="canvas-wrap">
+          <div
+            className="wave"
+            ref={waveDivRef}
+            onMouseDown={onWaveMouseDown}
+            onClick={onWaveClick}
+          >
+            <canvas ref={canvasRef} width={1200} height={360} />
+          </div>
+
+          {/* Fixed handles aligned to waveform bg bottom corners */}
+          <div className="handle handle-start" onMouseDown={onStartHandleDown} title="Trim start (snap to zero-cross; hold ⌘ to override)" />
+          <div className="handle handle-end" onMouseDown={onEndHandleDown} title="Trim end (snap to zero-cross; hold ⌘ to override)" />
+
+          {/* Playhead + LEFT silver tail */}
+          {!Number.isNaN(playhead) && (
+            <>
+              <div className="playtail" style={{ ["--p"]: pVal }} />
+              <div className="playhead" style={{ ["--p"]: pVal }} />
+            </>
+          )}
+        </div>
+
+        <div className="modal-actions">
+          <div><button className="btn-ghost" onClick={doReset}>Reset</button></div>
+          <div>
+            <button className="btn-ghost" onClick={onClose} style={{marginRight:8}}>Close</button>
+            <button
+              className="btn-primary"
+              onClick={()=>onCommit(slotIndex, { name, opts })}
+            >
+              Commit to Slot
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+/* ============================== Drawing helpers ============================== */
+
+function drawWaveColumns(ctx, W, H, data, strokeColor){
+  ctx.clearRect(0,0,W,H);
+  if (!data || data.length <= 1) return;
+
+  const bins = Math.min(W, 1600);
+  const step = Math.max(1, Math.floor(data.length / bins));
+  const mid = H / 2;
+
+  ctx.strokeStyle = strokeColor;
+  ctx.lineWidth = 1;
+
+  for (let i = 0; i < bins; i++){
+    const i0 = i * step;
+    let min = Infinity, max = -Infinity;
+    for (let k = 0; k < step && (i0 + k) < data.length; k++){
+      const v = data[i0 + k];
+      if (v < min) min = v;
+      if (v > max) max = v;
+    }
+    const x = Math.floor((i / bins) * W) + 0.5;
+    const y1 = Math.floor(mid + min * mid) + 0.5;
+    const y2 = Math.floor(mid + max * mid) + 0.5;
+    ctx.beginPath(); ctx.moveTo(x, y1); ctx.lineTo(x, y2); ctx.stroke();
+  }
+}
+
+function drawSelectionCanvas(canvas, raw, start, end){
+  const ctx = canvas?.getContext?.("2d");
+  if (!ctx || !raw) { if (ctx){ ctx.clearRect(0,0,canvas.width,canvas.height);} return; }
+  const W = canvas.width, H = canvas.height;
+  ctx.clearRect(0,0,W,H);
+
+  // background (Edit: 75%)
+  ctx.fillStyle = PALETTE.lcdOrangeRed75;
+  ctx.fillRect(0,0,W,H);
+
+  const selLen = Math.max(1, end - start);
+  const bins = Math.min(W, 2000);
+  const step = Math.max(1, Math.floor(selLen / bins));
+  const mid = H/2;
+
+  ctx.strokeStyle = PALETTE.darkCharcoal;
+  ctx.lineWidth = 1;
+
+  for (let i=0;i<bins;i++){
+    const i0 = start + i*step;
+    if (i0 >= end) break;
+    let min=Infinity, max=-Infinity;
+    for (let k=0;k<step && (i0+k)<end; k++){
+      const v = raw[i0+k];
+      if (v<min) min=v; if (v>max) max=v;
+    }
+    const x = Math.floor((i/bins)*W)+0.5;
+    const y1 = Math.floor(mid + min*mid)+0.5;
+    const y2 = Math.floor(mid + max*mid)+0.5;
+    ctx.beginPath(); ctx.moveTo(x,y1); ctx.lineTo(x,y2); ctx.stroke();
+  }
+}
