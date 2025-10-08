@@ -377,7 +377,21 @@ function normalizeToPeak(input, peakDb=-0.5){
   const out = new Float32Array(input.length);
   for (let i=0;i<input.length;i++) out[i] = input[i] * scale;
   return out;
-}
+  
+} 
+
+// ===== Pre-emphasis / Post-touch tuning for x2 workflow =====
+const PREEMPH_FREQ = 8000;            // Hz, shelf corner before decimation
+const PREEMPH_DB   = 8.0;             // dB, boost highs so they survive pitch-down on MD
+const PREEMPH_Q    = Math.SQRT1_2;    // shelf Q
+
+// Subtle post-touch so browser monitoring isn't overly bright
+const POST_SHELF_FREQ = 7000;         // Hz
+const POST_SHELF_DB   = 2.0;          // dB
+const POST_PEAK1_FREQ = 3500;         // Hz
+const POST_PEAK1_DB   = 1.0;          // dB
+const POST_PEAK2_FREQ = 120;          // Hz
+const POST_PEAK2_DB   = -1.5;         // dB (gentle low tightening)
 
 /* ---- Utility: apply 15 ms linear fades to a region (in-place copy) ---- */
 function applyBoundaryFades(region, sampleRate, ms=15){
@@ -397,52 +411,74 @@ function applyBoundaryFades(region, sampleRate, ms=15){
   return out;
 }
 
-/* ---- Pipelines ---- */
 function runExportPipelinePreview(mono, sr, opts){
   let region = applyBoundaryFades(mono, sr, 15);
   let out = region;
+
   if (opts?.x2){
+    // Pre-emphasis BEFORE band-limit/decimation to preserve highs for pitch-down on MD
+    out = biquadHighShelf(out, sr, PREEMPH_FREQ, PREEMPH_DB, PREEMPH_Q);
+
+    // Band-limit then decimate-by-2 (keeps time halved = speed x2)
     const fir = designLowpassFIR(sr, 0.45 * (sr/4), 101);
     const filtered = convolveFIR(out, fir);
     const dec = new Float32Array(Math.floor(filtered.length/2));
-    for (let j=0;j<dec.length;j++) dec[j] = filtered[j*2];
+    for (let j=0; j<dec.length; j++) dec[j] = filtered[j*2];
     out = dec;
   }
+
+  // Clean up very low frequencies
   out = highpassIIR(out, 30, sr);
+
   if (opts?.x2){
-    out = biquadHighShelf(out, sr, 7000, 5.0, Math.SQRT1_2);
-    out = biquadPeaking(out, sr, 3500, 1.5, 1.0);
-    out = biquadPeaking(out, sr, 120, -2.0, 0.7);
+    // Gentle post-touch so browser monitoring isn't overly bright
+    out = biquadHighShelf(out, sr, POST_SHELF_FREQ, POST_SHELF_DB, Math.SQRT1_2);
+    out = biquadPeaking(out, sr, POST_PEAK1_FREQ, POST_PEAK1_DB, 1.0);
+    out = biquadPeaking(out, sr, POST_PEAK2_FREQ, POST_PEAK2_DB, 0.7);
   }
+
   if (opts?.normalize !== false){
     out = normalizeToPeak(out, -0.5);
   }
+
   const targetSR = (opts?.rate === 22050) ? 22050 : 44100;
   out = resampleLinear(out, sr, targetSR);
+
   return { data: out, sampleRate: targetSR };
 }
 
 function runExportPipelineCommit(mono, sr, opts){
   let region = applyBoundaryFades(mono, sr, 15);
   let out = region;
+
   if (opts?.x2){
+    // Pre-emphasis BEFORE band-limit/decimation (commit path)
+    out = biquadHighShelf(out, sr, PREEMPH_FREQ, PREEMPH_DB, PREEMPH_Q);
+
     const fir = designLowpassFIR(sr, 0.45 * (sr/4), 101);
     const filtered = convolveFIR(out, fir);
     const dec = new Float32Array(Math.floor(filtered.length/2));
-    for (let j=0;j<dec.length;j++) dec[j] = filtered[j*2];
+    for (let j=0; j<dec.length; j++) dec[j] = filtered[j*2];
     out = dec;
   }
+
+  // Clean up very low frequencies
   out = highpassIIR(out, 30, sr);
+
   if (opts?.x2){
-    out = biquadHighShelf(out, sr, 7000, 5.0, Math.SQRT1_2);
-    out = biquadPeaking(out, sr, 3500, 1.5, 1.0);
-    out = biquadPeaking(out, sr, 120, -2.0, 0.7);
+    // Same gentle post-touch as preview
+    out = biquadHighShelf(out, sr, POST_SHELF_FREQ, POST_SHELF_DB, Math.SQRT1_2);
+    out = biquadPeaking(out, sr, POST_PEAK1_FREQ, POST_PEAK1_DB, 1.0);
+    out = biquadPeaking(out, sr, POST_PEAK2_FREQ, POST_PEAK2_DB, 0.7);
   }
+
   const targetSR = (opts?.rate === 22050) ? 22050 : 44100;
   out = resampleLinear(out, sr, targetSR);
+
   if (opts?.normalize !== false){
-    out = normalizeToPeak(out, -0.5); // LAST
+    out = normalizeToPeak(out, -0.5); // LAST in commit
   }
+
   return { data: out, sampleRate: targetSR };
 }
 
