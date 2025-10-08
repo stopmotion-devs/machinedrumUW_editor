@@ -1,10 +1,16 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
+import JSZip from "jszip";
+import { saveAs } from "file-saver";
 
 /**
  * MACHINEDRUM SAMPLE BANK CREATOR/EDITOR
  * Reset to your provided baseline, with minimal fixes:
  * - Playhead + tail only render while playing (no stray line).
  * - Single-playback guarded; spacebar toggles play/stop cleanly.
+ *
+ * + Export button + ZIP creation (flat root with numbered WAVs only).
+ * + Home page playback + RAM bar reflect committed edits/rates.
+ * + Header tweak: only the title text is nudged down (logo unchanged).
  */
 
 const PALETTE = {
@@ -81,6 +87,12 @@ const CSS = `
     white-space:nowrap; overflow:hidden; text-overflow:ellipsis;
     color:var(--slate);
     line-height:1.15;
+    display:flex; align-items:center; /* keep row layout with logo */
+    /* removed transform from here so logo doesn't move */
+  }
+  .title .title-text{
+    display:inline-block;
+    transform: translateY(9px); /* nudge ONLY the text down */
   }
   .sub{ font-size:var(--sub); line-height:1.25; color:var(--slate); }
   .ram{
@@ -430,6 +442,51 @@ function runExportPipelineCommit(mono, sr, opts){
   return { data: out, sampleRate: targetSR };
 }
 
+/* ============================== WAV encoding ============================== */
+function float32ToPCM16Buffer(float32) {
+  const out = new Int16Array(float32.length);
+  for (let i = 0; i < float32.length; i++) {
+    let s = Math.max(-1, Math.min(1, float32[i]));
+    out[i] = s < 0 ? s * 0x8000 : s * 0x7fff;
+  }
+  return out;
+}
+function encodeWavMonoPCM16(float32, sampleRate) {
+  const pcm16 = float32ToPCM16Buffer(float32);
+  const blockAlign = 2; // mono * 16-bit
+  const byteRate = sampleRate * blockAlign;
+  const dataSize = pcm16.length * 2;
+
+  const buffer = new ArrayBuffer(44 + dataSize);
+  const view = new DataView(buffer);
+
+  writeString(view, 0, "RIFF");
+  view.setUint32(4, 36 + dataSize, true);
+  writeString(view, 8, "WAVE");
+
+  writeString(view, 12, "fmt ");
+  view.setUint32(16, 16, true);
+  view.setUint16(20, 1, true);
+  view.setUint16(22, 1, true);
+  view.setUint32(24, sampleRate, true);
+  view.setUint32(28, byteRate, true);
+  view.setUint16(32, blockAlign, true);
+  view.setUint16(34, 16, true);
+
+  writeString(view, 36, "data");
+  view.setUint32(40, dataSize, true);
+
+  let offset = 44;
+  for (let i = 0; i < pcm16.length; i++, offset += 2) {
+    view.setInt16(offset, pcm16[i], true);
+  }
+
+  return new Blob([view], { type: "audio/wav" });
+}
+function writeString(view, offset, str) {
+  for (let i = 0; i < str.length; i++) view.setUint8(offset + i, str.charCodeAt(i));
+}
+
 /* ============================== App state ============================== */
 
 const emptySlot = () => ({
@@ -544,6 +601,7 @@ export default function App(){
         s.procData = baked.data;
         s.procSR   = baked.sampleRate;
 
+        // Commit to "raw" for home monitoring and RAM calc
         s.rawData  = baked.data;
         s.rawSR    = baked.sampleRate;
 
@@ -564,6 +622,68 @@ export default function App(){
     closeEdit();
   }
 
+  // ---------- Export helpers ----------
+  function sanitizeName(str) {
+    if (!str) return "sample";
+    return String(str)
+      .normalize("NFKD")
+      .replace(/[^a-zA-Z0-9 _-]+/g, "")
+      .replace(/\s+/g, "_")
+      .slice(0, 40);
+  }
+  function slotPrefix(i) {
+    return String(i + 1).padStart(2, "0");
+  }
+  function buildFileName(i, slotObj) {
+    const num = slotPrefix(i);
+    const base = sanitizeName(slotObj.name || slotObj.fileName || `slot_${num}`);
+    return `${num}_${base}.wav`;
+  }
+
+  async function exportSampleBank(){
+    try{
+      // Gather rendered (committed) content in slot order
+      const items = slots.map((s, i)=>({
+        i,
+        data: s.rawData || s.procData,
+        sr: s.rawSR || s.procSR || 44100,
+        name: buildFileName(i, s)
+      })).filter(x => x.data && x.data.length);
+
+      if (!items.length){
+        alert("No samples to export. Load or commit edits first.");
+        return;
+      }
+
+      // Build a flat zip (no subfolders)
+      const zip = new JSZip();
+
+      for (const it of items){
+        const wavBlob = encodeWavMonoPCM16(it.data, it.sr);
+        zip.file(it.name, wavBlob);
+      }
+
+      const blob = await zip.generateAsync({ type:"blob" });
+
+      let zipName = prompt("Name your exported ZIP folder:", "Machinedrum_Samples");
+
+// If the user clicked "Cancel", abort the export
+if (zipName === null) return;
+
+// Tidy up the name and fall back if it's empty
+zipName = zipName.trim();
+if (zipName === "") zipName = "Machinedrum_Samples";
+
+// Ensure .zip extension
+if (!zipName.toLowerCase().endsWith(".zip")) zipName += ".zip";
+
+saveAs(blob, zipName);
+    }catch(err){
+      console.error(err);
+      alert("Export failed. Please try again.");
+    }
+  }
+
   return (
     <div className="app">
       <style>{CSS}</style>
@@ -571,14 +691,15 @@ export default function App(){
       <div className="app-header">
         <div className="header-inner">
           <div className="title-wrap">
-<div className="title">
-  <img
-    src="/MachinedrumLogo.png"
-    alt="Machinedrum logo"
-    style={{ height: "2.5em", width: "auto", verticalAlign: "middle" }}
-  />
-  <span>&nbsp;SAMPLE EDITOR & BANK CREATOR</span>
-</div>            <div className="sub">
+            <div className="title">
+              <img
+                src="/MachinedrumLogo.png"
+                alt="Machinedrum logo"
+                style={{ height: "2.5em", width: "auto", verticalAlign: "middle" }}
+              />
+              <span className="title-text">&nbsp;SAMPLE EDITOR & BANK CREATOR</span>
+            </div>
+            <div className="sub">
               Click LOAD or drop samples directly into each slot • Click a loaded waveform to play/stop • Click EDIT to trim, double sample speed and/or adjust sample rates.
             </div>
           </div>
@@ -587,6 +708,14 @@ export default function App(){
               <div className="fill" />
               <div className="txt">RAM: {ram.mb} / 2.5 MB</div>
             </div>
+            <button
+              className="btn"
+              onClick={exportSampleBank}
+              title="Export all committed slot audio into a ZIP"
+              style={{ height: 26 }}
+            >
+              Export Sample Bank
+            </button>
           </div>
         </div>
       </div>
@@ -824,28 +953,39 @@ function EditModal({ slotIndex, slot, onClose, onCommit }){
 
   const spaceHeld = useRef(false);
   useEffect(()=>{
-    function onKeyDown(e){
-      if (e.key === "Escape"){ if (!dragState.current.dragging) onClose(); }
-      if (e.code === "Space"){
-        if (!spaceHeld.current){
-          e.preventDefault();
-          spaceHeld.current = true;
-          togglePlay(optsRef.current);
-        }else{
-          e.preventDefault();
-        }
+  function onKeyDown(e){
+    if (e.key === "Escape"){ 
+      if (!dragState.current.dragging) onClose(); 
+    }
+
+    if (e.code === "Space"){
+      if (!spaceHeld.current){
+        e.preventDefault();
+        spaceHeld.current = true;
+        togglePlay(optsRef.current);
+      } else {
+        e.preventDefault();
       }
     }
-    function onKeyUp(e){
-      if (e.code === "Space") spaceHeld.current = false;
+
+    // ✅ NEW: Pressing Enter commits edits
+    if (e.key === "Enter" && !dragState.current.dragging){
+      e.preventDefault();
+      onCommit(slotIndex, { start, end }, optsRef.current, name);
     }
-    window.addEventListener("keydown", onKeyDown);
-    window.addEventListener("keyup", onKeyUp);
-    return ()=>{
-      window.removeEventListener("keydown", onKeyDown);
-      window.removeEventListener("keyup", onKeyUp);
-    };
-  }, [onClose]);
+  }
+
+  function onKeyUp(e){
+    if (e.code === "Space") spaceHeld.current = false;
+  }
+
+  window.addEventListener("keydown", onKeyDown);
+  window.addEventListener("keyup", onKeyUp);
+  return ()=>{
+    window.removeEventListener("keydown", onKeyDown);
+    window.removeEventListener("keyup", onKeyUp);
+  };
+}, [onClose, onCommit, slotIndex, start, end, name]);
 
   useEffect(()=>{
     if (!canvasRef.current) return;
