@@ -818,6 +818,7 @@ function EditModal({ slotIndex, slot, onClose, onCommit }){
             onMouseDown={onWaveMouseDown}
             onClick={onWaveClick}
           >
+          
             <canvas ref={canvasRef} width={1200} height={360} />
           </div>
 

@@ -207,12 +207,16 @@ const CSS = `
     user-select: none;
   }
   .wave{
-    position:absolute; inset:28px 16px 28px 16px;
-    background: var(--lcd);
-    cursor: grab;
-    overflow: hidden;
-    z-index: 0;
-  }
+  position:absolute; inset:28px 16px 28px 16px;
+  background: var(--lcd);
+  cursor: grab;
+  overflow: hidden;
+  z-index: 0;
+
+  /* prevents browser page scroll/zoom while interacting with waveform */
+  touch-action: none;
+  overscroll-behavior: contain;
+}
   .wave.dragging{ cursor:grabbing; }
   .wave canvas{ width:100%; height:100%; display:block; background:transparent; }
 
@@ -741,11 +745,12 @@ saveAs(blob, zipName);
           slot={slots[editing.index]}
           onClose={closeEdit}
           onCommit={onCommitEdits}
-        />
+        /> 
       )}
     </div>
   );
 }
+
 
 /* ============================== Home Slot ============================== */
 
@@ -913,13 +918,14 @@ function EditModal({ slotIndex, slot, onClose, onCommit }){
 
   function prepHiDPICanvas(canvas, cssW, cssH){
     const dpr = Math.max(1, window.devicePixelRatio || 1);
-    canvas.width = Math.max(1, Math.floor(cssW * dpr));
+    canvas.width  = Math.max(1, Math.floor(cssW * dpr));
     canvas.height = Math.max(1, Math.floor(cssH * dpr));
     const ctx = canvas.getContext("2d");
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     return { ctx, W: cssW, H: cssH };
   }
 
+  // measure and draw once the modal mounts
   useEffect(()=>{
     function measure(){
       if (!waveDivRef.current) return;
@@ -951,42 +957,97 @@ function EditModal({ slotIndex, slot, onClose, onCommit }){
     lastX:0
   });
 
+  // === Keyboard: ESC closes, SPACE play/stop, ENTER commits ===
   const spaceHeld = useRef(false);
   useEffect(()=>{
-  function onKeyDown(e){
-    if (e.key === "Escape"){ 
-      if (!dragState.current.dragging) onClose(); 
-    }
-
-    if (e.code === "Space"){
-      if (!spaceHeld.current){
+    function onKeyDown(e){
+      if (e.key === "Escape"){
+        if (!dragState.current.dragging) onClose();
+      }
+      if (e.code === "Space"){
+        if (!spaceHeld.current){
+          e.preventDefault();
+          spaceHeld.current = true;
+          togglePlay(optsRef.current);
+        } else {
+          e.preventDefault();
+        }
+      }
+      if (e.key === "Enter" && !dragState.current.dragging){
         e.preventDefault();
-        spaceHeld.current = true;
-        togglePlay(optsRef.current);
-      } else {
-        e.preventDefault();
+        onCommit(slotIndex, { start, end }, optsRef.current, name);
       }
     }
-
-    // ✅ NEW: Pressing Enter commits edits
-    if (e.key === "Enter" && !dragState.current.dragging){
-      e.preventDefault();
-      onCommit(slotIndex, { start, end }, optsRef.current, name);
+    function onKeyUp(e){
+      if (e.code === "Space") spaceHeld.current = false;
     }
+    window.addEventListener("keydown", onKeyDown);
+    window.addEventListener("keyup", onKeyUp);
+    return ()=>{
+      window.removeEventListener("keydown", onKeyDown);
+      window.removeEventListener("keyup", onKeyUp);
+    };
+  }, [onClose, onCommit, slotIndex, start, end, name]);
+
+  // === Zoom with mouse wheel / trackpad pinch ===
+  function onWaveWheel(e){
+    if (!data || !canvasRef.current) return;
+
+    e.preventDefault();
+    e.stopPropagation();
+
+    const delta  = e.deltaY;                  // negative => zoom in
+    const factor = Math.exp(delta * 0.0012);  // smooth exponential scaling
+
+    const selStart = startRef.current;
+    const selEnd   = endRef.current;
+    const selLen   = Math.max(1, selEnd - selStart);
+
+    const rect = canvasRef.current.getBoundingClientRect();
+    const leftPad  = 16;
+    const rightPad = 16;
+    const usableW  = Math.max(1, rect.width - leftPad - rightPad);
+
+    const x = Math.max(leftPad, Math.min(rect.width - rightPad, e.clientX - rect.left));
+    const focusFrac = (x - leftPad) / usableW; // 0..1
+
+    const MIN = minSelSamples();
+    const maxLen = data.length;
+    const newLen = Math.min(maxLen, Math.max(MIN, Math.round(selLen * factor)));
+
+    const focus = selStart + focusFrac * selLen;
+    let newStart = Math.round(focus - focusFrac * newLen);
+    let newEnd   = newStart + newLen;
+
+    if (newStart < 0){ newStart = 0; newEnd = newStart + newLen; }
+    if (newEnd > data.length){
+      newEnd = data.length;
+      newStart = newEnd - newLen;
+      if (newStart < 0) newStart = 0;
+    }
+
+    setStart(newStart);
+    setEnd(newEnd);
   }
 
-  function onKeyUp(e){
-    if (e.code === "Space") spaceHeld.current = false;
-  }
+  // Stable ref to the wheel handler
+  const onWaveWheelRef = useRef(onWaveWheel);
+  useEffect(()=>{ onWaveWheelRef.current = onWaveWheel; }, [onWaveWheel]);
 
-  window.addEventListener("keydown", onKeyDown);
-  window.addEventListener("keyup", onKeyUp);
-  return ()=>{
-    window.removeEventListener("keydown", onKeyDown);
-    window.removeEventListener("keyup", onKeyUp);
-  };
-}, [onClose, onCommit, slotIndex, start, end, name]);
+  // Attach native wheel listener (passive:false so preventDefault works)
+  useEffect(()=>{
+    const el = waveDivRef.current;
+    if (!el) return;
+    const handle = (e)=> {
+      e.preventDefault();
+      e.stopPropagation();
+      onWaveWheelRef.current?.(e);
+    };
+    el.addEventListener("wheel", handle, { passive:false });
+    return ()=> el.removeEventListener("wheel", handle);
+  }, []);
 
+  // redraw when selection or canvas size changes
   useEffect(()=>{
     if (!canvasRef.current) return;
     if (waveW && waveH) prepHiDPICanvas(canvasRef.current, waveW, waveH);
