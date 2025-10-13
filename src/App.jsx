@@ -11,6 +11,10 @@ import { saveAs } from "file-saver";
  * + Export button + ZIP creation (flat root with numbered WAVs only).
  * + Home page playback + RAM bar reflect committed edits/rates.
  * + Header tweak: only the title text is nudged down (logo unchanged).
+ *
+ * + 32 kHz option.
+ * + “22,050 Hz” (regular) label without "(Lo-fi)".
+ * + “22,050 Hz (LoFi)” option: on EXPORT ONLY -> mono + downsample + normalize.
  */
 
 const PALETTE = {
@@ -87,12 +91,11 @@ const CSS = `
     white-space:nowrap; overflow:hidden; text-overflow:ellipsis;
     color:var(--slate);
     line-height:1.15;
-    display:flex; align-items:center; /* keep row layout with logo */
-    /* removed transform from here so logo doesn't move */
+    display:flex; align-items:center;
   }
   .title .title-text{
     display:inline-block;
-    transform: translateY(9px); /* nudge ONLY the text down */
+    transform: translateY(9px);
   }
   .sub{ font-size:var(--sub); line-height:1.25; color:var(--slate); }
   .ram{
@@ -207,16 +210,14 @@ const CSS = `
     user-select: none;
   }
   .wave{
-  position:absolute; inset:28px 16px 28px 16px;
-  background: var(--lcd);
-  cursor: grab;
-  overflow: hidden;
-  z-index: 0;
-
-  /* prevents browser page scroll/zoom while interacting with waveform */
-  touch-action: none;
-  overscroll-behavior: contain;
-}
+    position:absolute; inset:28px 16px 28px 16px;
+    background: var(--lcd);
+    cursor: grab;
+    overflow: hidden;
+    z-index: 0;
+    touch-action: none;
+    overscroll-behavior: contain;
+  }
   .wave.dragging{ cursor:grabbing; }
   .wave canvas{ width:100%; height:100%; display:block; background:transparent; }
 
@@ -282,7 +283,7 @@ function stereoToMonoFloat32(chL, chR) {
   return out;
 }
 function resampleLinear(source, srcRate, dstRate) {
-  if (srcRate === dstRate) return source;
+  if (srcRate === dstRate) return source.slice(0);
   const ratio = srcRate / dstRate;
   const outLen = Math.floor(source.length / ratio);
   const out = new Float32Array(outLen);
@@ -332,7 +333,7 @@ function convolveFIR(x, h){
   return y;
 }
 function biquadHighShelf(input, sampleRate, freq=7000, gainDb=5, Q=Math.SQRT1_2){
-  if (gainDb === 0) return input;
+  if (gainDb === 0) return input.slice(0);
   const A = Math.pow(10, gainDb/40);
   const w0 = 2*Math.PI*(freq/sampleRate);
   const alpha = Math.sin(w0)/(2*Q);
@@ -353,7 +354,7 @@ function biquadHighShelf(input, sampleRate, freq=7000, gainDb=5, Q=Math.SQRT1_2)
   return out;
 }
 function biquadPeaking(input, sampleRate, freq=3500, gainDb=1.5, Q=1.0){
-  if (gainDb === 0) return input;
+  if (gainDb === 0) return input.slice(0);
   const A = Math.pow(10, gainDb/40);
   const w0 = 2*Math.PI*freq/sampleRate;
   const alpha = Math.sin(w0)/(2*Q);
@@ -372,33 +373,19 @@ function biquadPeaking(input, sampleRate, freq=3500, gainDb=1.5, Q=1.0){
 function normalizeToPeak(input, peakDb=-0.5){
   let peak=0;
   for (let i=0;i<input.length;i++) peak = Math.max(peak, Math.abs(input[i]));
-  if (peak === 0) return input;
+  if (peak === 0) return input.slice(0);
   const scale = Math.pow(10, peakDb/20) / peak;
   const out = new Float32Array(input.length);
   for (let i=0;i<input.length;i++) out[i] = input[i] * scale;
   return out;
-  
-} 
-
-// ===== Pre-emphasis / Post-touch tuning for x2 workflow =====
-const PREEMPH_FREQ = 8000;            // Hz, shelf corner before decimation
-const PREEMPH_DB   = 8.0;             // dB, boost highs so they survive pitch-down on MD
-const PREEMPH_Q    = Math.SQRT1_2;    // shelf Q
-
-// Subtle post-touch so browser monitoring isn't overly bright
-const POST_SHELF_FREQ = 7000;         // Hz
-const POST_SHELF_DB   = 2.0;          // dB
-const POST_PEAK1_FREQ = 3500;         // Hz
-const POST_PEAK1_DB   = 1.0;          // dB
-const POST_PEAK2_FREQ = 120;          // Hz
-const POST_PEAK2_DB   = -1.5;         // dB (gentle low tightening)
+}
 
 /* ---- Utility: apply 15 ms linear fades to a region (in-place copy) ---- */
 function applyBoundaryFades(region, sampleRate, ms=15){
   const n = region.length;
-  if (n === 0) return region;
+  if (n === 0) return region.slice(0);
   const fadeSamp = Math.min(Math.floor((ms/1000)*sampleRate), Math.floor(n/2));
-  if (fadeSamp <= 0) return region;
+  if (fadeSamp <= 0) return region.slice(0);
   const out = region.slice(0);
   for (let i=0;i<fadeSamp;i++){
     const g = i / fadeSamp;
@@ -411,75 +398,69 @@ function applyBoundaryFades(region, sampleRate, ms=15){
   return out;
 }
 
+/* ---- Pipelines ---- */
 function runExportPipelinePreview(mono, sr, opts){
   let region = applyBoundaryFades(mono, sr, 15);
   let out = region;
-
   if (opts?.x2){
-    // Pre-emphasis BEFORE band-limit/decimation to preserve highs for pitch-down on MD
-    out = biquadHighShelf(out, sr, PREEMPH_FREQ, PREEMPH_DB, PREEMPH_Q);
-
-    // Band-limit then decimate-by-2 (keeps time halved = speed x2)
     const fir = designLowpassFIR(sr, 0.45 * (sr/4), 101);
     const filtered = convolveFIR(out, fir);
     const dec = new Float32Array(Math.floor(filtered.length/2));
-    for (let j=0; j<dec.length; j++) dec[j] = filtered[j*2];
+    for (let j=0;j<dec.length;j++) dec[j] = filtered[j*2];
     out = dec;
   }
-
-  // Clean up very low frequencies
   out = highpassIIR(out, 30, sr);
-
   if (opts?.x2){
-    // Gentle post-touch so browser monitoring isn't overly bright
-    out = biquadHighShelf(out, sr, POST_SHELF_FREQ, POST_SHELF_DB, Math.SQRT1_2);
-    out = biquadPeaking(out, sr, POST_PEAK1_FREQ, POST_PEAK1_DB, 1.0);
-    out = biquadPeaking(out, sr, POST_PEAK2_FREQ, POST_PEAK2_DB, 0.7);
+    out = biquadHighShelf(out, sr, 7000, 5.0, Math.SQRT1_2);
+    out = biquadPeaking(out, sr, 3500, 1.5, 1.0);
+    out = biquadPeaking(out, sr, 120, -2.0, 0.7);
   }
-
   if (opts?.normalize !== false){
     out = normalizeToPeak(out, -0.5);
   }
-
-  const targetSR = (opts?.rate === 22050) ? 22050 : 44100;
+  const targetSR =
+    opts?.rate === 22050 ? 22050 :
+    opts?.rate === 32000 ? 32000 :         // <<< NEW
+    44100;
   out = resampleLinear(out, sr, targetSR);
-
   return { data: out, sampleRate: targetSR };
 }
 
 function runExportPipelineCommit(mono, sr, opts){
   let region = applyBoundaryFades(mono, sr, 15);
   let out = region;
-
   if (opts?.x2){
-    // Pre-emphasis BEFORE band-limit/decimation (commit path)
-    out = biquadHighShelf(out, sr, PREEMPH_FREQ, PREEMPH_DB, PREEMPH_Q);
-
     const fir = designLowpassFIR(sr, 0.45 * (sr/4), 101);
     const filtered = convolveFIR(out, fir);
     const dec = new Float32Array(Math.floor(filtered.length/2));
-    for (let j=0; j<dec.length; j++) dec[j] = filtered[j*2];
+    for (let j=0;j<dec.length;j++) dec[j] = filtered[j*2];
     out = dec;
   }
-
-  // Clean up very low frequencies
   out = highpassIIR(out, 30, sr);
-
   if (opts?.x2){
-    // Same gentle post-touch as preview
-    out = biquadHighShelf(out, sr, POST_SHELF_FREQ, POST_SHELF_DB, Math.SQRT1_2);
-    out = biquadPeaking(out, sr, POST_PEAK1_FREQ, POST_PEAK1_DB, 1.0);
-    out = biquadPeaking(out, sr, POST_PEAK2_FREQ, POST_PEAK2_DB, 0.7);
+    out = biquadHighShelf(out, sr, 7000, 5.0, Math.SQRT1_2);
+    out = biquadPeaking(out, sr, 3500, 1.5, 1.0);
+    out = biquadPeaking(out, sr, 120, -2.0, 0.7);
   }
-
-  const targetSR = (opts?.rate === 22050) ? 22050 : 44100;
+  const targetSR =
+    opts?.rate === 22050 ? 22050 :
+    opts?.rate === 32000 ? 32000 :         // <<< NEW
+    44100;
   out = resampleLinear(out, sr, targetSR);
-
   if (opts?.normalize !== false){
-    out = normalizeToPeak(out, -0.5); // LAST in commit
+    out = normalizeToPeak(out, -0.5); // LAST
   }
-
   return { data: out, sampleRate: targetSR };
+}
+
+/* ---- LoFi 22.05 kHz export-only path (mono + downsample + normalize only) ---- */
+// NOTE: This is used *only at export time* if the user selected "22,050 Hz (LoFi)".
+// No EQ, no highpass, no fades, no x2 compensation here.
+function runLofi22050ExportOnly(mono, sr){
+  const monoCopy = mono.slice(0);              // already mono in app, but keep copy safe
+  const down = resampleLinear(monoCopy, sr, 22050);
+  const norm = normalizeToPeak(down, -0.5);
+  return { data: norm, sampleRate: 22050 };
 }
 
 /* ============================== WAV encoding ============================== */
@@ -535,7 +516,7 @@ const emptySlot = () => ({
   rawData: null,
   rawSR: 44100,
   edit: { start: 0, end: 0 },
-  opts: { normalize: true, rate: 44100, x2: false },
+  opts: { normalize: true, rate: 44100, x2: false, lofi22050: false }, // <<< CHANGED
 
   procData: null,
   procSR: 44100,
@@ -653,7 +634,7 @@ export default function App(){
         s.rev = (s.rev || 0) + 1;
       }
 
-      s.opts = opts;
+      s.opts = opts; // contains .lofi22050 flag now if set via UI
       if (typeof nextName === "string") s.name = nextName;
 
       ns[i] = s;
@@ -682,20 +663,35 @@ export default function App(){
 
   async function exportSampleBank(){
     try{
-      // Gather rendered (committed) content in slot order
-      const items = slots.map((s, i)=>({
-        i,
-        data: s.rawData || s.procData,
-        sr: s.rawSR || s.procSR || 44100,
-        name: buildFileName(i, s)
-      })).filter(x => x.data && x.data.length);
+      // Prepare items *with per-slot export transform* (LoFi case handled here)
+      const items = slots.map((s, i)=>{
+        const hasData = (s.rawData && s.rawData.length) || (s.procData && s.procData.length);
+        if (!hasData) return null;
+
+        // base: use committed (rawData/rawSR) for monitoring parity
+        let data = s.rawData || s.procData;
+        let sr = s.rawSR || s.procSR || 44100;
+
+        // LoFi export-only override: if user chose lofi 22.05kHz, downsample+normalize only
+        if (s?.opts?.lofi22050 && (s?.opts?.rate === 22050)) { // <<< NEW
+          const lofi = runLofi22050ExportOnly(data, sr);
+          data = lofi.data;
+          sr = lofi.sampleRate; // 22050
+        }
+
+        return {
+          i,
+          data,
+          sr,
+          name: buildFileName(i, s),
+        };
+      }).filter(Boolean);
 
       if (!items.length){
         alert("No samples to export. Load or commit edits first.");
         return;
       }
 
-      // Build a flat zip (no subfolders)
       const zip = new JSZip();
 
       for (const it of items){
@@ -706,18 +702,13 @@ export default function App(){
       const blob = await zip.generateAsync({ type:"blob" });
 
       let zipName = prompt("Name your exported ZIP folder:", "Machinedrum_Samples");
+      if (zipName === null) return; // respect Cancel
 
-// If the user clicked "Cancel", abort the export
-if (zipName === null) return;
+      zipName = zipName.trim();
+      if (zipName === "") zipName = "Machinedrum_Samples";
+      if (!zipName.toLowerCase().endsWith(".zip")) zipName += ".zip";
 
-// Tidy up the name and fall back if it's empty
-zipName = zipName.trim();
-if (zipName === "") zipName = "Machinedrum_Samples";
-
-// Ensure .zip extension
-if (!zipName.toLowerCase().endsWith(".zip")) zipName += ".zip";
-
-saveAs(blob, zipName);
+      saveAs(blob, zipName);
     }catch(err){
       console.error(err);
       alert("Export failed. Please try again.");
@@ -781,7 +772,7 @@ saveAs(blob, zipName);
           slot={slots[editing.index]}
           onClose={closeEdit}
           onCommit={onCommitEdits}
-        /> 
+        />
       )}
     </div>
   );
@@ -915,7 +906,7 @@ function loadIntoSlot(slotIndex, files, setSlots){
       s.rawData = data;
       s.rawSR = sampleRate;
       s.edit = { start:0, end:data.length };
-      if (!s.opts) s.opts = { normalize:true, rate:44100, x2:false };
+      if (!s.opts) s.opts = { normalize:true, rate:44100, x2:false, lofi22050:false }; // <<< CHANGED
       s.procData = null;
       s.procSR = s.opts.rate || 44100;
       s.rev = (s.rev || 0) + 1;
@@ -931,7 +922,7 @@ function EditModal({ slotIndex, slot, onClose, onCommit }){
   const [name, setName] = useState(slot.name || "");
   const [start, setStart] = useState(slot.edit.start || 0);
   const [end, setEnd] = useState(slot.edit.end || (slot.rawData?.length || 0));
-  const [opts, setOpts] = useState(slot.opts || { normalize:true, rate:44100, x2:false });
+  const [opts, setOpts] = useState(slot.opts || { normalize:true, rate:44100, x2:false, lofi22050:false }); // <<< CHANGED
 
   const [playing, setPlaying] = useState(false);
   const [playhead, setPlayhead] = useState(0); // 0..1
@@ -954,14 +945,13 @@ function EditModal({ slotIndex, slot, onClose, onCommit }){
 
   function prepHiDPICanvas(canvas, cssW, cssH){
     const dpr = Math.max(1, window.devicePixelRatio || 1);
-    canvas.width  = Math.max(1, Math.floor(cssW * dpr));
+    canvas.width = Math.max(1, Math.floor(cssW * dpr));
     canvas.height = Math.max(1, Math.floor(cssH * dpr));
     const ctx = canvas.getContext("2d");
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     return { ctx, W: cssW, H: cssH };
   }
 
-  // measure and draw once the modal mounts
   useEffect(()=>{
     function measure(){
       if (!waveDivRef.current) return;
@@ -993,22 +983,20 @@ function EditModal({ slotIndex, slot, onClose, onCommit }){
     lastX:0
   });
 
-  // === Keyboard: ESC closes, SPACE play/stop, ENTER commits ===
   const spaceHeld = useRef(false);
   useEffect(()=>{
     function onKeyDown(e){
-      if (e.key === "Escape"){
-        if (!dragState.current.dragging) onClose();
-      }
+      if (e.key === "Escape"){ if (!dragState.current.dragging) onClose(); }
       if (e.code === "Space"){
         if (!spaceHeld.current){
           e.preventDefault();
           spaceHeld.current = true;
           togglePlay(optsRef.current);
-        } else {
+        }else{
           e.preventDefault();
         }
       }
+      // Enter commits
       if (e.key === "Enter" && !dragState.current.dragging){
         e.preventDefault();
         onCommit(slotIndex, { start, end }, optsRef.current, name);
@@ -1025,65 +1013,6 @@ function EditModal({ slotIndex, slot, onClose, onCommit }){
     };
   }, [onClose, onCommit, slotIndex, start, end, name]);
 
-  // === Zoom with mouse wheel / trackpad pinch ===
-  function onWaveWheel(e){
-    if (!data || !canvasRef.current) return;
-
-    e.preventDefault();
-    e.stopPropagation();
-
-    const delta  = e.deltaY;                  // negative => zoom in
-    const factor = Math.exp(delta * 0.0012);  // smooth exponential scaling
-
-    const selStart = startRef.current;
-    const selEnd   = endRef.current;
-    const selLen   = Math.max(1, selEnd - selStart);
-
-    const rect = canvasRef.current.getBoundingClientRect();
-    const leftPad  = 16;
-    const rightPad = 16;
-    const usableW  = Math.max(1, rect.width - leftPad - rightPad);
-
-    const x = Math.max(leftPad, Math.min(rect.width - rightPad, e.clientX - rect.left));
-    const focusFrac = (x - leftPad) / usableW; // 0..1
-
-    const MIN = minSelSamples();
-    const maxLen = data.length;
-    const newLen = Math.min(maxLen, Math.max(MIN, Math.round(selLen * factor)));
-
-    const focus = selStart + focusFrac * selLen;
-    let newStart = Math.round(focus - focusFrac * newLen);
-    let newEnd   = newStart + newLen;
-
-    if (newStart < 0){ newStart = 0; newEnd = newStart + newLen; }
-    if (newEnd > data.length){
-      newEnd = data.length;
-      newStart = newEnd - newLen;
-      if (newStart < 0) newStart = 0;
-    }
-
-    setStart(newStart);
-    setEnd(newEnd);
-  }
-
-  // Stable ref to the wheel handler
-  const onWaveWheelRef = useRef(onWaveWheel);
-  useEffect(()=>{ onWaveWheelRef.current = onWaveWheel; }, [onWaveWheel]);
-
-  // Attach native wheel listener (passive:false so preventDefault works)
-  useEffect(()=>{
-    const el = waveDivRef.current;
-    if (!el) return;
-    const handle = (e)=> {
-      e.preventDefault();
-      e.stopPropagation();
-      onWaveWheelRef.current?.(e);
-    };
-    el.addEventListener("wheel", handle, { passive:false });
-    return ()=> el.removeEventListener("wheel", handle);
-  }, []);
-
-  // redraw when selection or canvas size changes
   useEffect(()=>{
     if (!canvasRef.current) return;
     if (waveW && waveH) prepHiDPICanvas(canvasRef.current, waveW, waveH);
@@ -1243,7 +1172,6 @@ function EditModal({ slotIndex, slot, onClose, onCommit }){
     if (!data) return;
     if (!canStartNow()) return;
 
-    // If something is already playing anywhere, stop (treat as toggle-off)
     if (sharedSource){
       stopAllAudio();
       setPlaying(false);
@@ -1300,6 +1228,11 @@ function EditModal({ slotIndex, slot, onClose, onCommit }){
   const tailWidth = Math.max(0, Math.min(tailMax, headPx - leftPad));
   const tailLeft = headPx - tailWidth;
 
+  // Select value: string for the special LoFi, otherwise the numeric rate as string
+  const rateSelectValue = opts.lofi22050
+    ? "22050_lofi"
+    : String(opts.rate || 44100); // <<< NEW
+
   return (
     <div className="modal-backdrop" onClick={onBackdropClick}>
       <div className="modal" onClick={(e)=>e.stopPropagation()}>
@@ -1320,12 +1253,22 @@ function EditModal({ slotIndex, slot, onClose, onCommit }){
             <div className="control">
               <label>Sample rate:</label>
               <select
-                value={opts.rate}
-                onChange={e=>setOpts(o=>({...o, rate: parseInt(e.target.value,10)}))}
+                value={rateSelectValue}                                  // <<< CHANGED
+                onChange={e=>{
+                  const v = e.target.value;
+                  if (v === "22050_lofi"){                                // <<< NEW
+                    setOpts(o=>({ ...o, rate: 22050, lofi22050: true }));
+                  } else {
+                    const num = parseInt(v, 10);
+                    setOpts(o=>({ ...o, rate: num, lofi22050: false }));
+                  }
+                }}
                 style={{border:"1px solid var(--slate)", background:"#fff"}}
               >
-                <option value={44100}>44,100 Hz</option>
-                <option value={22050}>22,050 Hz (Lo-fi)</option>
+                <option value="44100">44,100 Hz</option>
+                <option value="32000">32,000 Hz</option>                 {/* <<< NEW */}
+                <option value="22050">22,050 Hz</option>                 {/* <<< CHANGED (label only) */}
+                <option value="22050_lofi">22,050 Hz (LoFi)</option>     {/* <<< NEW */}
               </select>
             </div>
             <div className="control">
