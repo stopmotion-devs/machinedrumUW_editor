@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import JSZip from "jszip";
 import { saveAs } from "file-saver";
+const RAM_LIMIT_BYTES = 2.5 * 1024 * 1024; // Machinedrum ≈ 2.5 MB
 
 /**
  * MACHINEDRUM SAMPLE BANK CREATOR/EDITOR
@@ -8,7 +9,7 @@ import { saveAs } from "file-saver";
  * - Playhead + tail only render while playing (no stray line).
  * - Single-playback guarded; spacebar toggles play/stop cleanly.
  *
- * + Export button + ZIP creation (flat root with numbered WAVs only).
+ * + Export button + ZIP creation with Wav/ (numbered mono WAVs) and Syx/ (matching SDS dumps).
  * + Home page playback + RAM bar reflect committed edits/rates.
  * + Header tweak: only the title text is nudged down (logo unchanged).
  *
@@ -338,18 +339,23 @@ function biquadHighShelf(input, sampleRate, freq=7000, gainDb=5, Q=Math.SQRT1_2)
   const w0 = 2*Math.PI*(freq/sampleRate);
   const alpha = Math.sin(w0)/(2*Q);
   const cosw0 = Math.cos(w0);
+
   const b0 =    A*((A+1) + (A-1)*cosw0 + 2*Math.sqrt(A)*alpha);
   const b1 = -2*A*((A-1) + (A+1)*cosw0);
   const b2 =    A*((A+1) + (A-1)*cosw0 - 2*Math.sqrt(A)*alpha);
   const a0 =       (A+1) - (A-1)*cosw0 + 2*Math.sqrt(A)*alpha;
   const a1 =  2*((A-1) - (A+1)*cosw0);
   const a2 =       (A+1) - (A-1)*cosw0 - 2*Math.sqrt(A)*alpha;
+
   const out = new Float32Array(input.length);
-  let x1=0,x2=0,y1=0,y2=0;
+  let x1=0, x2=0, y1=0, y2=0;
+
   for (let i=0;i<input.length;i++){
     const x = input[i];
-    const y = (b0/a0)*x + (b1/a0)*x1 + (b2/a0)/a0*x2 - (a1/a0)*y1 - (a2/a0)*y2;
-    out[i]=y; x2=x1; x1=x; y2=y1; y1=y;
+    const y = (b0/a0)*x + (b1/a0)*x1 + (b2/a0)*x2 - (a1/a0)*y1 - (a2/a0)*y2;
+    out[i] = y;
+    x2 = x1; x1 = x;
+    y2 = y1; y1 = y;
   }
   return out;
 }
@@ -361,12 +367,16 @@ function biquadPeaking(input, sampleRate, freq=3500, gainDb=1.5, Q=1.0){
   const cosw0 = Math.cos(w0);
   const b0 = 1 + alpha*A, b1 = -2*cosw0, b2 = 1 - alpha*A;
   const a0 = 1 + alpha/A, a1 = -2*cosw0, a2 = 1 - alpha/A;
+
   const out = new Float32Array(input.length);
-  let x1=0,x2=0,y1=0,y2=0;
+  let x1=0, x2=0, y1=0, y2=0;
+
   for (let i=0;i<input.length;i++){
     const x = input[i];
-    out[i] = (b0/a0)*x + (b1/a0)*x1 + (b2/a0)/a0*x2 - (a1/a0)*y1 - (a2/a0)*y2;
-    x2=x1; x1=x; y2=y1; y1=out[i];
+    const y = (b0/a0)*x + (b1/a0)*x1 + (b2/a0)*x2 - (a1/a0)*y1 - (a2/a0)*y2;
+    out[i] = y;
+    x2 = x1; x1 = x;
+    y2 = y1; y1 = y;
   }
   return out;
 }
@@ -508,6 +518,240 @@ function writeString(view, offset, str) {
   for (let i = 0; i < str.length; i++) view.setUint8(offset + i, str.charCodeAt(i));
 }
 
+/* ============================== SDS encode/decode (minimal, self-contained) ============================== */
+/*
+  Notes:
+  - This is a conservative, “universal” SDS v1 single-sample dump.
+  - We pack 16-bit mono PCM as 7-bit bytes per SDS (8->7 scheme).
+  - We write a simple header with sample length, rate (Hz), name (truncated), and the slot number.
+  - Machinedrum/MCL behavior with SDS indexing varies; we still keep filename prefixes for human/tool order.
+  - If a receiver rejects the dump, we’ll tweak IDs later (the rest of the app won’t break).
+*/
+
+const SDS = {
+  // Universal Non-Real-Time
+  UNIVERSAL_NON_RT: 0x7E,
+  // “All devices” address
+  DEV_ALL: 0x7F,
+  // SDS sub-IDs (per MMA)
+  SUB_SAMPLE_HEADER: 0x01,     // Sample Dump Header
+  SUB_SAMPLE_DATA:   0x02,     // Sample Data Packet
+  SUB_SAMPLE_EOF:    0x03,     // Sample Dump End Of Sample
+  SUB_SAMPLE_ACK:    0x7F,     // Not used here
+};
+
+// 8x 7-bit packing (SDS): pack 7 bytes (LSBs only) from 8th "prefix byte" of MSBs.
+function pack7bit(bytes) {
+  const out = [];
+  for (let i = 0; i < bytes.length; i += 7) {
+    let msb = 0;
+    const block = [];
+    for (let j = 0; j < 7; j++) {
+      const b = bytes[i + j] ?? 0;
+      msb |= ((b & 0x80) ? (1 << j) : 0);
+      block.push(b & 0x7F);
+    }
+    out.push(msb, ...block);
+  }
+  return Uint8Array.from(out);
+}
+
+// Unpack SDS 7-bit groups back to 8-bit bytes
+function unpack7bit(packed) {
+  const out = [];
+  for (let i = 0; i < packed.length; i += 8) {
+    const msb = packed[i] ?? 0;
+    for (let j = 0; j < 7; j++) {
+      const b = packed[i + 1 + j];
+      if (b == null) break;
+      out.push(((msb >> j) & 1 ? 0x80 : 0) | (b & 0x7F));
+    }
+  }
+  return Uint8Array.from(out);
+}
+
+// Cheap checksum (7-bit sum) — used by SDS for packets
+function sdsChecksum(arr) {
+  let sum = 0;
+  for (let i = 0; i < arr.length; i++) sum = (sum + (arr[i] & 0x7F)) & 0x7F;
+  return sum & 0x7F;
+}
+
+// Convert Float32 mono [-1..1] -> Int16 PCM buffer (little endian bytes)
+function float32ToPCM16LEBytes(f32) {
+  const out = new Uint8Array(f32.length * 2);
+  let o = 0;
+  for (let i = 0; i < f32.length; i++) {
+    let s = Math.max(-1, Math.min(1, f32[i]));
+    const v = s < 0 ? s * 0x8000 : s * 0x7FFF;
+    const n = v | 0;
+    out[o++] = n & 0xFF;
+    out[o++] = (n >>> 8) & 0xFF;
+  }
+  return out;
+}
+
+// Convert Int16 PCM little-endian bytes back to Float32 mono
+function pcm16LEBytesToFloat32(bytes) {
+  const n = (bytes.length / 2) | 0;
+  const out = new Float32Array(n);
+  for (let i = 0, j = 0; i < n; i++, j += 2) {
+    const lo = bytes[j];
+    const hi = bytes[j + 1];
+    const s = (hi << 8) | lo;
+    const val = (s & 0x8000) ? (s | 0xFFFF0000) : s; // sign extend
+    out[i] = Math.max(-1, Math.min(1, val / 32768));
+  }
+  return out;
+}
+
+// ---- Public helpers you’ll call ----
+
+// sdsEncodeSample({float32, sampleRate, name, slotNumber}) -> Blob (.syx)
+//
+// - name: string without numeric prefix (we truncate to 16 ASCII-safe chars in header)
+// - slotNumber: 1..48 (we store this in the SDS “sample number” field, 0..127)
+function sdsEncodeSample({ float32, sampleRate, name, slotNumber }) {
+  const NAME_MAX = 16;
+  const safeName = (String(name || "sample")
+    .normalize("NFKD")
+    .replace(/[^\x20-\x7E]/g, "_")
+    .slice(0, NAME_MAX)).padEnd(NAME_MAX, " ");
+
+  const slot = Math.max(0, Math.min(127, (slotNumber | 0))); // 0..127 per SDS
+  const sr = Math.max(8000, Math.min(96000, sampleRate | 0));
+
+  // PCM payload (16-bit LE)
+  const pcmLE = float32ToPCM16LEBytes(float32);
+  const sampleFrames = (pcmLE.length / 2) | 0; // mono
+
+  const packets = [];
+
+  // 1) Header
+  {
+    // SDS header data (7-bit clean)
+    // We put: sample number, format=16-bit mono, sample rate (Hz), length (frames), name (16 chars)
+    // Layout here is a pragmatic encoding often accepted by SDS tools:
+    const body = [];
+    body.push(slot & 0x7F);              // sample number (receiver may ignore)
+    body.push(0x01);                     // format: 1 = 16-bit PCM mono (convention)
+    // sample rate 24-bit (Hz) -> 3 bytes (LSB first, 7-bit safe later)
+    body.push(sr & 0x7F, (sr >> 7) & 0x7F, (sr >> 14) & 0x7F);
+    // length frames 24-bit -> 3 bytes
+    body.push(sampleFrames & 0x7F, (sampleFrames >> 7) & 0x7F, (sampleFrames >> 14) & 0x7F);
+    // name (16 bytes, 7-bit safe)
+    for (let i = 0; i < NAME_MAX; i++) body.push(safeName.charCodeAt(i) & 0x7F);
+
+    const sum = sdsChecksum(body);
+    const msg = [0xF0, SDS.UNIVERSAL_NON_RT, SDS.DEV_ALL, SDS.SUB_SAMPLE_HEADER, ...body, sum, 0xF7];
+    packets.push(Uint8Array.from(msg));
+  }
+
+  // 2) Data packets: chunk raw bytes, pack to 7-bit, each with checksum
+  {
+    // chunk size before 7-bit packing; we’ll take 7*16 = 112 bytes per packet body (after packing -> 128)
+    const CHUNK = 112;
+    for (let i = 0; i < pcmLE.length; i += CHUNK) {
+      const slice = pcmLE.subarray(i, Math.min(i + CHUNK, pcmLE.length));
+      const packed = pack7bit(slice); // yields blocks of 8 bytes per 7 input
+      const body = Array.from(packed, b => b & 0x7F);
+      const sum = sdsChecksum(body);
+      const msg = [0xF0, SDS.UNIVERSAL_NON_RT, SDS.DEV_ALL, SDS.SUB_SAMPLE_DATA, ...body, sum, 0xF7];
+      packets.push(Uint8Array.from(msg));
+    }
+  }
+
+  // 3) End Of Sample
+  {
+    const body = [slot & 0x7F];
+    const sum = sdsChecksum(body);
+    const msg = [0xF0, SDS.UNIVERSAL_NON_RT, SDS.DEV_ALL, SDS.SUB_SAMPLE_EOF, ...body, sum, 0xF7];
+    packets.push(Uint8Array.from(msg));
+  }
+
+  // Concatenate to one .syx
+  let total = 0;
+  for (const p of packets) total += p.length;
+  const out = new Uint8Array(total);
+  let o = 0;
+  for (const p of packets) { out.set(p, o); o += p.length; }
+  return new Blob([out], { type: "application/octet-stream" });
+}
+
+// sdsDecodeSysex(arrayBuffer) -> { float32, sampleRate, name, slotNumber } | null
+//
+// Very tolerant parser: looks for header, then data, then EOF; ignores unknown packets.
+async function sdsDecodeSysex(arrayBuf) {
+  const bytes = new Uint8Array(arrayBuf);
+  let i = 0;
+
+  let name = "sample";
+  let slotNumber = 0;
+  let sampleRate = 44100;
+
+  const dataBlocks = [];
+
+  function readPacketAt(idx) {
+    if (bytes[idx] !== 0xF0) return null;
+    let j = idx + 1;
+    while (j < bytes.length && bytes[j] !== 0xF7) j++;
+    if (j >= bytes.length) return null;
+    return bytes.subarray(idx, j + 1);
+  }
+
+  while (i < bytes.length) {
+    if (bytes[i] !== 0xF0) { i++; continue; }
+    const pkt = readPacketAt(i);
+    if (!pkt) break;
+    i += pkt.length;
+
+    if (pkt.length < 6) continue;
+    if (pkt[1] !== SDS.UNIVERSAL_NON_RT) continue; // filter other SysEx
+    const subId = pkt[3];
+
+    if (subId === SDS.SUB_SAMPLE_HEADER) {
+      // parse body (pkt[4.. -2]) ignoring last checksum before F7
+      const body = pkt.subarray(4, pkt.length - 2);
+      slotNumber = body[0] & 0x7F;
+      // body[1] format (ignored)
+      const sr0 = body[2] | 0, sr1 = body[3] | 0, sr2 = body[4] | 0;
+      sampleRate = (sr0 & 0x7F) | ((sr1 & 0x7F) << 7) | ((sr2 & 0x7F) << 14);
+      if (!sampleRate) sampleRate = 44100;
+
+      const nm = [];
+      for (let k = 8; k < 24 && k < body.length; k++) {  // 8..23 => 16 chars
+          const c = body[k] & 0x7F;
+          if (c >= 32 && c <= 126) nm.push(String.fromCharCode(c));
+      }
+      if (nm.length) name = nm.join("").trim();
+    }
+    else if (subId === SDS.SUB_SAMPLE_DATA) {
+      const body = pkt.subarray(4, pkt.length - 2);
+      // Unpack back to 8-bit then append
+      const unpacked = unpack7bit(body);
+      dataBlocks.push(unpacked);
+    }
+    else if (subId === SDS.SUB_SAMPLE_EOF) {
+      // done
+      break;
+    }
+  }
+
+  if (!dataBlocks.length) return null;
+
+  // Concatenate 8-bit PCM LE bytes, convert to Float32
+  let total = 0;
+  for (const b of dataBlocks) total += b.length;
+  const all = new Uint8Array(total);
+  let o = 0;
+  for (const b of dataBlocks) { all.set(b, o); o += b.length; }
+
+  // Ensure even length for 16-bit
+  const even = all.length & 1 ? all.subarray(0, all.length - 1) : all;
+  const f32 = pcm16LEBytesToFloat32(even);
+  return { float32: f32, sampleRate, name, slotNumber };
+}
+
 /* ============================== App state ============================== */
 
 const emptySlot = () => ({
@@ -529,25 +773,44 @@ export default function App(){
   const [editing, setEditing] = useState({ open:false, index:-1 });
 
   const ram = useMemo(()=>{
-    let totalSec = 0;
-    for (const s of slots){
-      if (s.procData && s.procData.length){
-        totalSec += s.procData.length / (s.procSR || 44100);
-        continue;
-      }
-      if (s.rawData){
-        const sr = s.rawSR || 44100;
-        const st = s.edit.start || 0;
-        const en = Math.max(st+1, s.edit.end || s.rawData.length);
-        const secs = (en - st) / sr;
-        const postSecs = s.opts?.x2 ? secs/2 : secs;
-        totalSec += postSecs;
-      }
+    let totalBytes = 0;
+
+  for (let i = 0; i < slots.length; i++) {
+    const s = slots[i];
+
+    // Pick the exact buffer that will be exported for this slot
+    let base = null;
+    let sr = 44100;
+
+    if (s.procData && s.procData.length) {
+      base = s.procData;
+      sr = s.procSR || 44100;
+    } else if (s.rawData && s.rawData.length) {
+      base = s.rawData;
+      sr = s.rawSR || 44100;
+    } else {
+      continue; // empty slot
     }
-    const bytes = Math.ceil(totalSec * 44100 * 1.5);
-    const mb = bytes / (1024*1024);
-    const pct = Math.min(1, mb / 2.5);
-    return { mb: mb.toFixed(2), pct };
+
+    let frames = base.length;
+
+    // Export-only LoFi rule (downsample to 22,050 on export)
+    if (s?.opts?.lofi22050 && (s?.opts?.rate === 22050)) {
+      // We don't need the actual resampled buffer to estimate RAM:
+      // length scales proportionally by rate ratio.
+      frames = Math.floor(frames * (22050 / sr));
+      sr = 22050;
+    }
+
+    // Machinedrum memory ~ 12-bit mono => 1.5 bytes per sample frame
+    const bytes = Math.ceil(frames * 1.5);
+    totalBytes += bytes;
+  }
+
+  const mb = totalBytes / (1024 * 1024);
+  const pct = Math.min(1, totalBytes / RAM_LIMIT_BYTES);
+
+  return { mb: mb.toFixed(2), pct };
   }, [slots]);
 
   useEffect(()=>{
@@ -652,68 +915,172 @@ export default function App(){
       .replace(/\s+/g, "_")
       .slice(0, 40);
   }
+  function stripLeadingIndex(str){
+  // Remove "01_", "001-", "7  " etc. at the start, but keep the rest
+  return String(str).replace(/^\s*\d{1,3}[_\-\s]+/, "");
+  }
   function slotPrefix(i) {
     return String(i + 1).padStart(2, "0");
   }
+  
   function buildFileName(i, slotObj) {
-    const num = slotPrefix(i);
-    const base = sanitizeName(slotObj.name || slotObj.fileName || `slot_${num}`);
-    return `${num}_${base}.wav`;
+  const num = slotPrefix(i);
+  const base = sanitizeName(
+    stripLeadingIndex(slotObj.name || slotObj.fileName || `slot_${num}`)
+  );
+  return `${num}_${base}.wav`;
   }
 
   async function exportSampleBank(){
-    try{
-      // Prepare items *with per-slot export transform* (LoFi case handled here)
-      const items = slots.map((s, i)=>{
-        const hasData = (s.rawData && s.rawData.length) || (s.procData && s.procData.length);
-        if (!hasData) return null;
+  try{
+    // Prepare items (LoFi override kept exactly as you had it)
+    const items = slots.map((s, i)=>{
+      const hasData = (s.rawData && s.rawData.length) || (s.procData && s.procData.length);
+      if (!hasData) return null;
 
-        // base: use committed (rawData/rawSR) for monitoring parity
-        let data = s.rawData || s.procData;
-        let sr = s.rawSR || s.procSR || 44100;
+      let data = s.rawData || s.procData;
+      let sr = s.rawSR || s.procSR || 44100;
 
-        // LoFi export-only override: if user chose lofi 22.05kHz, downsample+normalize only
-        if (s?.opts?.lofi22050 && (s?.opts?.rate === 22050)) { // <<< NEW
-          const lofi = runLofi22050ExportOnly(data, sr);
-          data = lofi.data;
-          sr = lofi.sampleRate; // 22050
-        }
-
-        return {
-          i,
-          data,
-          sr,
-          name: buildFileName(i, s),
-        };
-      }).filter(Boolean);
-
-      if (!items.length){
-        alert("No samples to export. Load or commit edits first.");
-        return;
+      if (s?.opts?.lofi22050 && (s?.opts?.rate === 22050)) {
+        const lofi = runLofi22050ExportOnly(data, sr);
+        data = lofi.data;
+        sr = lofi.sampleRate;
       }
 
-      const zip = new JSZip();
+      const wavName = buildFileName(i, s);               // e.g. "01_Kick.wav"
+      const sdsNameBase = sanitizeName(stripLeadingIndex(s.name || s.fileName || `slot_${String(i+1).padStart(2,"0")}`));
+      const slotNumber = i + 1;
 
-      for (const it of items){
-        const wavBlob = encodeWavMonoPCM16(it.data, it.sr);
-        zip.file(it.name, wavBlob);
-      }
+      return { i, data, sr, wavName, sdsNameBase, slotNumber };
+    }).filter(Boolean);
 
-      const blob = await zip.generateAsync({ type:"blob" });
-
-      let zipName = prompt("Name your exported ZIP folder:", "Machinedrum_Samples");
-      if (zipName === null) return; // respect Cancel
-
-      zipName = zipName.trim();
-      if (zipName === "") zipName = "Machinedrum_Samples";
-      if (!zipName.toLowerCase().endsWith(".zip")) zipName += ".zip";
-
-      saveAs(blob, zipName);
-    }catch(err){
-      console.error(err);
-      alert("Export failed. Please try again.");
+    if (!items.length){
+      alert("No samples to export. Load or commit edits first.");
+      return;
     }
+
+    const zip = new JSZip();
+    const wavFolder = zip.folder("Wav");
+    const syxFolder = zip.folder("Syx");
+
+    for (const it of items){
+      // WAV
+      const wavBlob = encodeWavMonoPCM16(it.data, it.sr);
+      wavFolder.file(it.wavName, wavBlob);
+
+      // SDS (internal name has NO numeric prefix)
+      const syxBlob = sdsEncodeSample({
+        float32: it.data,
+        sampleRate: it.sr,
+        name: it.sdsNameBase,       // clean, no number prefix
+        slotNumber: it.slotNumber,  // 1..48
+      });
+      const syxFileName = it.wavName.replace(/\.wav$/i, ".syx");
+      syxFolder.file(syxFileName, syxBlob);
+    }
+
+    const blob = await zip.generateAsync({ type:"blob" });
+
+    let zipName = prompt("Name your exported ZIP folder:", "Machinedrum_Samples");
+    if (zipName === null) return; // respect Cancel
+
+    zipName = zipName.trim();
+    if (zipName === "") zipName = "Machinedrum_Samples";
+    if (!zipName.toLowerCase().endsWith(".zip")) zipName += ".zip";
+
+    saveAs(blob, zipName);
+  }catch(err){
+    console.error(err);
+    alert("Export failed. Please try again.");
   }
+}
+
+// ---------- Page-level batch import (drop WAV/SYX anywhere outside slots) ----------
+async function handlePageDrop(e){
+  // If the target was a slot, let the slot's own handler run (we only catch drops on the page background)
+  if (e.target && e.target.closest && e.target.closest(".slot")) return;
+
+  e.preventDefault();
+
+  const files = Array.from(e.dataTransfer?.files || []);
+  if (!files.length) return;
+
+  const wavs = files
+  .filter(isAudioFile)
+  .sort((a,b)=> a.name.localeCompare(b.name, undefined, { numeric:true, sensitivity:"base" }));
+  const syxs = files.filter(isSyxFile);
+
+  // 1) Decode SYX (we’ll place those with explicit slot numbers first)
+  const decodedSyx = [];
+  for (const f of syxs){
+    const r = await decodeSyxFile(f);
+    if (r) decodedSyx.push({ file: f, ...r });
+  }
+
+  // Place SYX with slotNumber (1..48) exactly; others will go to free slots
+  setSlots(prev=>{
+    const ns = prev.map(s => ({...s}));
+    // a) Exact placements
+    for (const it of decodedSyx){
+      if (it.slotNumber >= 1 && it.slotNumber <= 48){
+        const idx = it.slotNumber - 1;
+        ns[idx] = {
+          ...(ns[idx] || {}),
+          fileName: it.name || `slot_${String(idx+1).padStart(2,"0")}.syx`,
+          name: it.name || ns[idx]?.name || "",
+          rawData: it.data,
+          rawSR: it.sampleRate || 44100,
+          edit: { start:0, end: it.data.length },
+          opts: ns[idx]?.opts || { normalize:true, rate:44100, x2:false, lofi22050:false },
+          procData: null,
+          procSR: ns[idx]?.opts?.rate || 44100,
+          rev: (ns[idx]?.rev || 0) + 1,
+        };
+      }
+    }
+    return ns;
+  });
+
+  // b) Place remaining SYX (no slotNumber) and WAVs into next free slots (ordered)
+  const syxNoSlot = decodedSyx.filter(it => !(it.slotNumber >=1 && it.slotNumber <=48));
+
+  // Build uniform list for remaining
+  const wavDecoded = [];
+  for (const f of wavs){
+    try{
+      const { data, sampleRate } = await decodeFileToMono(f);
+      wavDecoded.push({ file: f, data, sampleRate, name: f.name.replace(/\.[Ww][Aa][Vv]$/, "") });
+    }catch{}
+  }
+
+  const remainder = [
+    ...syxNoSlot.map(it => ({ kind:"syx", name: it.name, data: it.data, sampleRate: it.sampleRate })),
+    ...wavDecoded.map(it => ({ kind:"wav", name: it.name, data: it.data, sampleRate: it.sampleRate })),
+  ];
+
+  if (!remainder.length) return;
+
+  setSlots(prev=>{
+    const ns = prev.map(s => ({...s}));
+    for (const it of remainder){
+      const idx = nextFreeIndex(ns);
+      if (idx < 0) break;
+      ns[idx] = {
+        ...(ns[idx] || {}),
+        fileName: (it.kind === "wav" ? it.name + ".wav" : it.name + ".syx"),
+        name: it.name || ns[idx]?.name || "",
+        rawData: it.data,
+        rawSR: it.sampleRate || 44100,
+        edit: { start:0, end: it.data.length },
+        opts: ns[idx]?.opts || { normalize:true, rate:44100, x2:false, lofi22050:false },
+        procData: null,
+        procSR: ns[idx]?.opts?.rate || 44100,
+        rev: (ns[idx]?.rev || 0) + 1,
+      };
+    }
+    return ns;
+  });
+}
 
   return (
     <div className="app">
@@ -751,14 +1118,18 @@ export default function App(){
         </div>
       </div>
 
-      <div className="page">
+      <div
+        className="page"
+        onDragOver={(e)=>{ e.preventDefault(); }}
+        onDrop={handlePageDrop}
+      >
         <div className="grid">
           {slots.map((slot, i)=>(
             <HomeSlot
               key={i}
               index={i}
               slot={slot}
-              onLoad={(files)=>loadIntoSlot(i, files, setSlots)}
+              onLoad={(files)=>loadManyIntoSlots(i, files, setSlots)}
               onEdit={()=>openEdit(i)}
               onPlay={()=>toggleSlotPlay(i)}
             />
@@ -868,12 +1239,12 @@ function HomeSlot({ index, slot, onLoad, onEdit, onPlay }){
       <input
         ref={inputRef}
         type="file"
-        accept="audio/*,.wav,.aiff,.mp3"
-        multiple={false}
+        accept="audio/*,.wav,.aiff,.mp3,.syx"
+        multiple={true}                  // was false
         style={{display:"none"}}
         onChange={e=>{
           const files = Array.from(e.target.files || []);
-          if (files.length) onLoad(files);
+          if (files.length) onLoad(files);   // pass ALL files, not just first
           e.currentTarget.value = "";
         }}
       />
@@ -882,6 +1253,45 @@ function HomeSlot({ index, slot, onLoad, onEdit, onPlay }){
 }
 
 /* ============================== Decode/load ============================== */
+
+// ---------- Batch import helpers (WAV + SYX) ----------
+const isAudioFile = (f) => /\.(wav|aif|aiff|mp3)$/i.test(f.name) || (f.type||"").includes("audio");
+const isSyxFile   = (f) => /\.syx$/i.test(f.name);
+
+async function decodeSyxFile(file){
+  try{
+    const buf = await file.arrayBuffer();
+    const res = await sdsDecodeSysex(buf);
+    if (!res) return null;
+    return {
+      data: res.float32,
+      sampleRate: res.sampleRate || 44100,
+      name: res.name || "",
+      slotNumber: res.slotNumber || 0,
+    };
+  }catch{
+    return null;
+  }
+}
+
+// Fills next free slot index (0..47); returns -1 if none
+function nextFreeIndex(slots){
+  for (let i=0;i<slots.length;i++){
+    const s = slots[i];
+    if (!(s.rawData && s.rawData.length)) return i;
+  }
+  return -1;
+}
+
+function nextFreeIndexFrom(slots, startIndex){
+  const N = slots.length;
+  for (let step=0; step<N; step++){
+    const idx = (startIndex + step) % N;
+    const s = slots[idx];
+    if (!(s.rawData && s.rawData.length)) return idx;
+  }
+  return -1;
+}
 
 async function decodeFileToMono(file){
   const ctx = ensureCtx();
@@ -914,6 +1324,91 @@ function loadIntoSlot(slotIndex, files, setSlots){
       return ns;
     });
   }).catch(()=> alert("Could not decode this audio file."));
+}
+
+async function loadManyIntoSlots(startIndex, files, setSlots){
+  if (!files?.length) return;
+
+  // Keep dialog selection order sensible
+  const all = [...files].sort((a,b)=> a.name.localeCompare(b.name, undefined, { numeric:true, sensitivity:"base" }));
+
+  const wavs = all.filter(isAudioFile);
+  const syxs = all.filter(isSyxFile);
+
+  // 1) Decode SYX
+  const decodedSyx = [];
+  for (const f of syxs){
+    try{
+      const r = await decodeSyxFile(f);
+      if (r) decodedSyx.push({ file:f, ...r });
+    }catch{}
+  }
+
+  // 2) Place numbered SYX (1..48) exactly
+  const numberedSyx = decodedSyx.filter(it => it.slotNumber>=1 && it.slotNumber<=48);
+  const unnumberedSyx = decodedSyx.filter(it => !(it.slotNumber>=1 && it.slotNumber<=48));
+
+  if (numberedSyx.length){
+    setSlots(prev=>{
+      const ns = prev.map(s=>({...s}));
+      for (const it of numberedSyx){
+        const idx = it.slotNumber - 1;
+        ns[idx] = {
+          ...(ns[idx] || emptySlot()),
+          fileName: it.file?.name || `${it.name||"sample"}.syx`,
+          name: it.name || ns[idx]?.name || "",
+          rawData: it.data,
+          rawSR: it.sampleRate || 44100,
+          edit: { start:0, end: it.data.length },
+          opts: ns[idx]?.opts || { normalize:true, rate:44100, x2:false, lofi22050:false },
+          procData: null,
+          procSR: ns[idx]?.opts?.rate || 44100,
+          rev: (ns[idx]?.rev || 0) + 1,
+        };
+      }
+      return ns;
+    });
+  }
+
+  // 3) Decode WAV/AIFF/MP3 → mono
+  const wavDecoded = [];
+  for (const f of wavs){
+    try{
+      const { data, sampleRate } = await decodeFileToMono(f);
+      wavDecoded.push({ file:f, data, sampleRate, name: f.name.replace(/\.[Ww][Aa][Vv]|\.AIF{1,2}|\.MP3$/i, "") });
+    }catch{}
+  }
+
+  // 4) Build remainder in user order
+  const remainder = [
+    ...unnumberedSyx.map(it => ({ kind:"syx", name: it.name, data: it.data, sampleRate: it.sampleRate, file: it.file })),
+    ...wavDecoded.map(it => ({ kind:"wav", name: it.name, data: it.data, sampleRate: it.sampleRate, file: it.file })),
+  ];
+  if (!remainder.length) return;
+
+  // 5) Place remainder starting at the clicked slot, wrapping and skipping filled slots
+  setSlots(prev=>{
+    const ns = prev.map(s=>({...s}));
+    let cursor = startIndex;
+    for (const it of remainder){
+      const idx = nextFreeIndexFrom(ns, cursor);
+      if (idx < 0) break;
+      ns[idx] = {
+        ...(ns[idx] || emptySlot()),
+        fileName: it.file?.name || (it.kind==="wav" ? it.name + ".wav" : it.name + ".syx"),
+        name: it.name || ns[idx]?.name || "",
+        rawData: it.data,
+        rawSR: it.sampleRate || 44100,
+        edit: { start:0, end: it.data.length },
+        opts: ns[idx]?.opts || { normalize:true, rate:44100, x2:false, lofi22050:false },
+        procData: null,
+        procSR: ns[idx]?.opts?.rate || 44100,
+        rev: (ns[idx]?.rev || 0) + 1,
+      };
+      cursor = (idx + 1) % ns.length;
+    }
+    return ns;
+  });
 }
 
 /* ============================== Edit Modal ============================== */
