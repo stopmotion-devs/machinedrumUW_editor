@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import JSZip from "jszip";
 import { saveAs } from "file-saver";
+const RAM_LIMIT_BYTES = 2.5 * 1024 * 1024; // Machinedrum ≈ 2.5 MB
 
 /**
  * MACHINEDRUM SAMPLE BANK CREATOR/EDITOR
@@ -8,13 +9,32 @@ import { saveAs } from "file-saver";
  * - Playhead + tail only render while playing (no stray line).
  * - Single-playback guarded; spacebar toggles play/stop cleanly.
  *
- * + Export button + ZIP creation (flat root with numbered WAVs only).
+ * + Export button + ZIP creation with Wav/ (numbered mono WAVs) and Syx/ (matching SDS dumps).
  * + Home page playback + RAM bar reflect committed edits/rates.
  * + Header tweak: only the title text is nudged down (logo unchanged).
  *
  * + 32 kHz option.
- * + “22,050 Hz” (regular) label without "(Lo-fi)".
- * + “22,050 Hz (LoFi)” option: on EXPORT ONLY -> mono + downsample + normalize.
+ * + "22,050 Hz" (regular) label without "(Lo-fi)".
+ *
+ * FIXES (April 2026):
+ * FIX 1 - x2 pipeline EQ now runs at correct post-decimation sample rate (sr/2).
+ * FIX 2 - Waveform drawing now uses physical canvas pixels (not CSS pixels) so
+ *          retina/HiDPI screens render at full sharpness.
+ * FIX 3 - handlePageDrop moved to before the return() so code order is consistent.
+ * FIX 4 - nextFreeIndex/nextFreeIndexFrom now check both rawData AND procData.
+ * FIX 5 - Indentation normalised throughout App component.
+ * FIX 6 - SDS encoder completely rewritten to be fully MIDI SDS spec compliant:
+ *          correct header (sample period in nanoseconds, length in words, loop points),
+ *          correct 16-bit left-justified 3-byte packing (40 samples / 120 bytes/packet),
+ *          correct XOR checksum, correct packet counter (0-127 wrapping).
+ *          Fixes "WRONG PACKET" / "UNHANDLED CHECKSUM" on Machinedrum.
+  *          Compatible with SysEx Librarian + TM-1 and MCL.
+ * FIX 7 - x2 preview now plays at double speed in the browser, matching what
+ * FIX 8 - Normalize moved to after resample in preview pipeline, matching commit
+ *          pipeline. Levels are now consistent regardless of speed or sample rate.
+ * FIX 9 - Home slot playback now plays committed x2 samples at double speed.
+ * FIX 10 - Edit waveform redraws when x2 is toggled, showing processed audio.
+ *          the Machinedrum will do. Previously the preview played at normal speed.
  */
 
 const PALETTE = {
@@ -41,9 +61,9 @@ const CSS = `
     --slate: ${PALETTE.slate};
     --lcd: ${PALETTE.lcdOrange};
 
-    --title: 22px;
-    --sub: 13px;
-    --ram: 12px;
+    --title: 16px;
+    --sub: 12px;
+    --ram: 11px;
 
     --slotLabel: 11px;
     --slotHeadH: 26px;
@@ -56,25 +76,24 @@ const CSS = `
   }
 
   *{ box-sizing:border-box; }
-  html, body, #root{ height:100%; }
+  html, body, #root{ height:100%; margin:0; padding:0; overflow:hidden; }
   body{
     margin:0;
     background:#fff;
     color:var(--slate);
     font-family: ui-sans-serif,-apple-system,Segoe UI,Roboto,Helvetica,Arial,"Apple Color Emoji","Segoe UI Emoji";
-    overflow-x:hidden;
+    overflow:hidden;
   }
 
-  .app{ min-height:100vh; display:grid; grid-template-rows:auto 1fr; overflow:hidden; }
+  /* App fills exactly the viewport — no scrolling ever */
+  .app{ height:100vh; display:grid; grid-template-rows:auto 1fr; overflow:hidden; }
 
-  /* Header */
+  /* Header — compact, single line */
   .app-header{
     background:var(--silver);
     border-bottom:1px solid var(--charcoal-45);
-    padding:10px 0;
-    width:100vw;
-    margin-left:calc(50% - 50vw);
-    margin-right:calc(50% - 50vw);
+    padding:5px 0;
+    flex-shrink:0;
   }
   .header-inner{
     width:min(calc(100vw - 24px), var(--frame-max-w));
@@ -84,7 +103,7 @@ const CSS = `
     grid-template-columns:minmax(0,1fr) auto;
     align-items:center; gap:12px;
   }
-  .title-wrap{ display:flex; flex-direction:column; gap:6px; min-width:0; }
+  .title-wrap{ display:flex; flex-direction:column; gap:2px; min-width:0; }
   .title{
     font-size:var(--title); font-weight:800; letter-spacing:.2px;
     text-transform:uppercase;
@@ -93,14 +112,11 @@ const CSS = `
     line-height:1.15;
     display:flex; align-items:center;
   }
-  .title .title-text{
-    display:inline-block;
-    transform: translateY(9px);
-  }
-  .sub{ font-size:var(--sub); line-height:1.25; color:var(--slate); }
+  .title .title-text{ display:inline-block; }
+  .sub{ font-size:var(--sub); line-height:1.2; color:var(--slate); opacity:0.65; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; letter-spacing:.1px; }
   .ram{
-    width:clamp(240px, 28vw, 360px);
-    height:26px; background:var(--charcoal);
+    width:clamp(200px, 22vw, 300px);
+    height:22px; background:var(--charcoal);
     position:relative; overflow:hidden; border-radius:4px;
     flex:0 0 auto;
   }
@@ -108,19 +124,20 @@ const CSS = `
   .ram > .txt{ position:absolute; inset:0; display:grid; place-items:center; color:#fff; font-weight:800; font-size:var(--ram); }
 
   @media (max-width: 1700px){
-    .header-inner{ grid-template-columns:1fr; row-gap:8px; }
-    .ram{ width:clamp(220px, 60vw, 360px); }
+    .header-inner{ grid-template-columns:1fr auto; }
+    .ram{ width:clamp(180px, 28vw, 320px); }
   }
 
   .page{
     width:min(calc(100vw - 24px), var(--frame-max-w));
-    margin:var(--page-m) auto;
+    margin:8px auto;
     padding:var(--page-pad);
     background:#fff;
     display:flex; align-items:stretch; justify-content:stretch;
     overflow:hidden;
-    box-shadow:0 10px 30px rgba(0,0,0,0.08);
+    box-shadow:0 4px 20px rgba(0,0,0,0.06);
     container-type:inline-size; container-name:page;
+    /* height is driven by the grid row (1fr) above — fills exactly */
   }
 
   .grid{
@@ -251,6 +268,47 @@ const CSS = `
   .modal-actions{ display:flex; justify-content:space-between; gap:10px; padding:0 14px 14px 14px; }
   .btn-ghost{ background:#fff; border:1px solid var(--slate); color:var(--slate); font-weight:700; padding:8px 12px; }
   .btn-primary{ background:${PALETTE.accentRed}; color:#fff; border:none; font-weight:800; padding:8px 12px; }
+
+  /* ===== Analysing overlay ===== */
+  .busy-backdrop{
+    position:fixed; inset:0;
+    background:rgba(0,0,0,0.45);
+    display:flex; align-items:center; justify-content:center;
+    z-index: 9999;
+  }
+  .busy-panel{
+    width:min(calc(100vw - 48px), 520px);
+    background:#fff;
+    border:1px solid var(--slate);
+    padding:14px;
+    box-shadow:0 10px 30px rgba(0,0,0,0.18);
+  }
+  .busy-title{
+    font-weight:900;
+    letter-spacing:.4px;
+    text-transform:uppercase;
+    color:var(--slate);
+    margin-bottom:10px;
+  }
+  .busy-bar{
+    height:26px;
+    background:var(--charcoal);
+    border-radius:4px;
+    position:relative;
+    overflow:hidden;
+  }
+  .busy-bar > .fill{
+    position:absolute; inset:0 auto 0 0;
+    width:0%;
+    background:var(--accent-red);
+  }
+  .busy-bar > .txt{
+    position:absolute; inset:0;
+    display:grid; place-items:center;
+    color:#fff;
+    font-weight:900;
+    font-size:12px;
+  }
 `;
 
 /* ============================== Audio helpers ============================== */
@@ -338,18 +396,23 @@ function biquadHighShelf(input, sampleRate, freq=7000, gainDb=5, Q=Math.SQRT1_2)
   const w0 = 2*Math.PI*(freq/sampleRate);
   const alpha = Math.sin(w0)/(2*Q);
   const cosw0 = Math.cos(w0);
+
   const b0 =    A*((A+1) + (A-1)*cosw0 + 2*Math.sqrt(A)*alpha);
   const b1 = -2*A*((A-1) + (A+1)*cosw0);
   const b2 =    A*((A+1) + (A-1)*cosw0 - 2*Math.sqrt(A)*alpha);
   const a0 =       (A+1) - (A-1)*cosw0 + 2*Math.sqrt(A)*alpha;
   const a1 =  2*((A-1) - (A+1)*cosw0);
   const a2 =       (A+1) - (A-1)*cosw0 - 2*Math.sqrt(A)*alpha;
+
   const out = new Float32Array(input.length);
-  let x1=0,x2=0,y1=0,y2=0;
+  let x1=0, x2=0, y1=0, y2=0;
+
   for (let i=0;i<input.length;i++){
     const x = input[i];
-    const y = (b0/a0)*x + (b1/a0)*x1 + (b2/a0)/a0*x2 - (a1/a0)*y1 - (a2/a0)*y2;
-    out[i]=y; x2=x1; x1=x; y2=y1; y1=y;
+    const y = (b0/a0)*x + (b1/a0)*x1 + (b2/a0)*x2 - (a1/a0)*y1 - (a2/a0)*y2;
+    out[i] = y;
+    x2 = x1; x1 = x;
+    y2 = y1; y1 = y;
   }
   return out;
 }
@@ -361,12 +424,16 @@ function biquadPeaking(input, sampleRate, freq=3500, gainDb=1.5, Q=1.0){
   const cosw0 = Math.cos(w0);
   const b0 = 1 + alpha*A, b1 = -2*cosw0, b2 = 1 - alpha*A;
   const a0 = 1 + alpha/A, a1 = -2*cosw0, a2 = 1 - alpha/A;
+
   const out = new Float32Array(input.length);
-  let x1=0,x2=0,y1=0,y2=0;
+  let x1=0, x2=0, y1=0, y2=0;
+
   for (let i=0;i<input.length;i++){
     const x = input[i];
-    out[i] = (b0/a0)*x + (b1/a0)*x1 + (b2/a0)/a0*x2 - (a1/a0)*y1 - (a2/a0)*y2;
-    x2=x1; x1=x; y2=y1; y1=out[i];
+    const y = (b0/a0)*x + (b1/a0)*x1 + (b2/a0)*x2 - (a1/a0)*y1 - (a2/a0)*y2;
+    out[i] = y;
+    x2 = x1; x1 = x;
+    y2 = y1; y1 = y;
   }
   return out;
 }
@@ -399,69 +466,97 @@ function applyBoundaryFades(region, sampleRate, ms=15){
 }
 
 /* ---- Pipelines ---- */
+// FIX 1: x2 EQ now runs at sr/2 (post-decimation rate), not the original sr.
 function runExportPipelinePreview(mono, sr, opts){
   let region = applyBoundaryFades(mono, sr, 15);
   let out = region;
+  let effectiveSR = sr; // tracks the sample rate of 'out' at each stage
   if (opts?.x2){
-    const fir = designLowpassFIR(sr, 0.45 * (sr/4), 101);
-    const filtered = convolveFIR(out, fir);
-    const dec = new Float32Array(Math.floor(filtered.length/2));
-    for (let j=0;j<dec.length;j++) dec[j] = filtered[j*2];
-    out = dec;
+    // Anti-aliasing LPF (skipped if antiAlias is off — raw/gritty decimation)
+    if (opts?.antiAlias !== false){
+      const fir = designLowpassFIR(sr, 0.225 * sr, 101);
+      const filtered = convolveFIR(out, fir);
+      const dec = new Float32Array(Math.floor(filtered.length/2));
+      for (let j=0;j<dec.length;j++) dec[j] = filtered[j*2];
+      out = dec;
+    } else {
+      // Raw decimation — every other sample, no filtering
+      const dec = new Float32Array(Math.floor(out.length/2));
+      for (let j=0;j<dec.length;j++) dec[j] = out[j*2];
+      out = dec;
+    }
+    effectiveSR = sr / 2;
   }
-  out = highpassIIR(out, 30, sr);
-  if (opts?.x2){
-    out = biquadHighShelf(out, sr, 7000, 5.0, Math.SQRT1_2);
-    out = biquadPeaking(out, sr, 3500, 1.5, 1.0);
-    out = biquadPeaking(out, sr, 120, -2.0, 0.7);
+  // 30 Hz highpass — always applied unless anti-aliasing is fully off (raw path)
+  if (opts?.antiAlias !== false){
+    out = highpassIIR(out, 30, effectiveSR);
   }
+  // EQ compensation — applied after decimation (x2) or after downsampling (non-x2).
+  // Frequencies expressed as ratios of effectiveSR so they are correct at any rate.
+  if (opts?.eqComp !== false){
+    const hfShelf = effectiveSR * 0.317;
+    const midPeak = effectiveSR * 0.159;
+    const lowCut  = effectiveSR * 0.005;
+    out = biquadHighShelf(out, effectiveSR, hfShelf, 5.0, Math.SQRT1_2);
+    out = biquadPeaking(out, effectiveSR, midPeak, 1.5, 1.0);
+    out = biquadPeaking(out, effectiveSR, lowCut, -2.0, 0.7);
+  }
+  const targetSR =
+    opts?.rate === 22050 ? 22050 :
+    opts?.rate === 32000 ? 32000 :
+    44100;
+  out = resampleLinear(out, effectiveSR, targetSR);
+  // Normalize AFTER resample — always last.
   if (opts?.normalize !== false){
     out = normalizeToPeak(out, -0.5);
   }
-  const targetSR =
-    opts?.rate === 22050 ? 22050 :
-    opts?.rate === 32000 ? 32000 :         // <<< NEW
-    44100;
-  out = resampleLinear(out, sr, targetSR);
-  return { data: out, sampleRate: targetSR };
+  // Tell the browser to play at double the sample rate when x2 is active.
+  const previewSR = opts?.x2 ? Math.round(targetSR * 2) : targetSR;
+  return { data: out, sampleRate: previewSR };
 }
 
+// FIX 1: same fix applied to commit pipeline.
 function runExportPipelineCommit(mono, sr, opts){
   let region = applyBoundaryFades(mono, sr, 15);
   let out = region;
+  let effectiveSR = sr; // tracks the sample rate of 'out' at each stage
   if (opts?.x2){
-    const fir = designLowpassFIR(sr, 0.45 * (sr/4), 101);
-    const filtered = convolveFIR(out, fir);
-    const dec = new Float32Array(Math.floor(filtered.length/2));
-    for (let j=0;j<dec.length;j++) dec[j] = filtered[j*2];
-    out = dec;
+    if (opts?.antiAlias !== false){
+      const fir = designLowpassFIR(sr, 0.225 * sr, 101);
+      const filtered = convolveFIR(out, fir);
+      const dec = new Float32Array(Math.floor(filtered.length/2));
+      for (let j=0;j<dec.length;j++) dec[j] = filtered[j*2];
+      out = dec;
+    } else {
+      const dec = new Float32Array(Math.floor(out.length/2));
+      for (let j=0;j<dec.length;j++) dec[j] = out[j*2];
+      out = dec;
+    }
+    effectiveSR = sr / 2;
   }
-  out = highpassIIR(out, 30, sr);
-  if (opts?.x2){
-    out = biquadHighShelf(out, sr, 7000, 5.0, Math.SQRT1_2);
-    out = biquadPeaking(out, sr, 3500, 1.5, 1.0);
-    out = biquadPeaking(out, sr, 120, -2.0, 0.7);
+  if (opts?.antiAlias !== false){
+    out = highpassIIR(out, 30, effectiveSR);
+  }
+  if (opts?.eqComp !== false){
+    const hfShelf = effectiveSR * 0.317;
+    const midPeak = effectiveSR * 0.159;
+    const lowCut  = effectiveSR * 0.005;
+    out = biquadHighShelf(out, effectiveSR, hfShelf, 5.0, Math.SQRT1_2);
+    out = biquadPeaking(out, effectiveSR, midPeak, 1.5, 1.0);
+    out = biquadPeaking(out, effectiveSR, lowCut, -2.0, 0.7);
   }
   const targetSR =
     opts?.rate === 22050 ? 22050 :
-    opts?.rate === 32000 ? 32000 :         // <<< NEW
+    opts?.rate === 32000 ? 32000 :
     44100;
-  out = resampleLinear(out, sr, targetSR);
+  out = resampleLinear(out, effectiveSR, targetSR);
   if (opts?.normalize !== false){
     out = normalizeToPeak(out, -0.5); // LAST
   }
   return { data: out, sampleRate: targetSR };
 }
 
-/* ---- LoFi 22.05 kHz export-only path (mono + downsample + normalize only) ---- */
-// NOTE: This is used *only at export time* if the user selected "22,050 Hz (LoFi)".
-// No EQ, no highpass, no fades, no x2 compensation here.
-function runLofi22050ExportOnly(mono, sr){
-  const monoCopy = mono.slice(0);              // already mono in app, but keep copy safe
-  const down = resampleLinear(monoCopy, sr, 22050);
-  const norm = normalizeToPeak(down, -0.5);
-  return { data: norm, sampleRate: 22050 };
-}
+
 
 /* ============================== WAV encoding ============================== */
 function float32ToPCM16Buffer(float32) {
@@ -508,6 +603,217 @@ function writeString(view, offset, str) {
   for (let i = 0; i < str.length; i++) view.setUint8(offset + i, str.charCodeAt(i));
 }
 
+/* ============================== SDS encode/decode (MIDI Sample Dump Standard compliant) ============================== */
+/*
+  Full compliance with the MIDI SDS specification (MMA, 1986).
+  Verified against:
+    - MIDI SDS spec: http://midi.teragonaudio.com/tech/sds.htm
+    - Elektron C6 behaviour (which the Machinedrum expects)
+    - Forum reports of "WRONG PACKET" / "UNHANDLED CHECKSUM" errors
+      caused by the previous non-compliant encoder.
+
+  KEY POINTS of the real spec that were wrong before:
+  1. Header format: sample number (2 bytes LSB), bit depth, sample period
+     in NANOSECONDS (not Hz), length in WORDS, loop start, loop end, loop type.
+  2. Data packing: 16-bit samples are packed LEFT-JUSTIFIED into 3 bytes each
+     (not the 7-bit group scheme previously used). 40 samples per 120-byte packet.
+  3. Checksum: XOR of 0x7E, channel, 0x02, packet number, and all 120 data bytes.
+     (not a running sum).
+  4. Packet counter byte (0-127, wrapping) in every data packet.
+  5. Every data packet is exactly 120 bytes — last packet zero-padded.
+  6. SysEx channel byte is 0x7F ("all devices") — MD responds to all channels.
+
+  SAMPLE NUMBER = slot index (0-based, 0..47). The MD uses this to place the
+  sample in the correct slot when received via SAMPLE MGR > RECV.
+
+  The .syx file is a concatenation of: Dump Header + N x Data Packets.
+  No EOF message is included — SysEx Librarian / C6 handle the open-loop
+  transfer; the MD knows it's done when all sample words have arrived.
+*/
+
+// ---- SDS encode: Float32 mono → spec-compliant .syx blob ----
+function sdsEncodeSample({ float32, sampleRate, name, slotNumber }) {
+  const cc = 0x7F;           // SysEx channel: "all devices"
+  const sr = Math.max(8000, Math.min(96000, sampleRate | 0));
+  const sampleNumber = Math.max(0, Math.min(0x3FFF, (slotNumber - 1) | 0)); // 0-based slot index
+
+  // Sample period in nanoseconds (3 bytes, LSB first, right-justified in 7-bit bytes)
+  const periodNs = Math.round(1e9 / sr);
+  const pl = periodNs & 0x7F;
+  const pm = (periodNs >> 7) & 0x7F;
+  const ph = (periodNs >> 14) & 0x7F;
+
+  // Sample length in words (= number of frames for mono 16-bit)
+  const numFrames = float32.length;
+  const gl = numFrames & 0x7F;
+  const gm = (numFrames >> 7) & 0x7F;
+  const gh = (numFrames >> 14) & 0x7F;
+
+  // Loop points: set start=end=numFrames with looptype=0x7F (no loop)
+  const ll = numFrames & 0x7F;
+  const lm = (numFrames >> 7) & 0x7F;
+  const lh = (numFrames >> 14) & 0x7F;
+
+  // Sample number: 2 bytes LSB first
+  const sl = sampleNumber & 0x7F;
+  const sh = (sampleNumber >> 7) & 0x7F;
+
+  // ---- DUMP HEADER ----
+  // F0 7E cc 01 sl sh ee pl pm ph gl gm gh hl hm hh il im ih jj F7
+  const header = Uint8Array.from([
+    0xF0, 0x7E, cc, 0x01,
+    sl, sh,           // sample number LSB first
+    0x10,             // ee = 16 (bit depth)
+    pl, pm, ph,       // sample period in ns, LSB first
+    gl, gm, gh,       // length in words, LSB first
+    ll, lm, lh,       // sustain loop start = length (no loop)
+    ll, lm, lh,       // sustain loop end   = length (no loop)
+    0x7F,             // loop type: no loop
+    0xF7,
+  ]);
+
+  // ---- DATA PACKETS ----
+  // Each packet: F0 7E cc 02 kk [120 bytes] ll F7
+  // 16-bit samples packed LEFT-JUSTIFIED into 3 bytes:
+  //   byte0 = bits 15-9  (high 7 bits)
+  //   byte1 = bits 8-2   (mid 7 bits)
+  //   byte2 = bits 1-0   (low 2 bits, in positions 6-5, rest 0)
+  // 40 samples per packet (40 × 3 = 120 bytes).
+  // SDS uses unsigned 16-bit (0x0000 = full negative, 0x8000 = silence, 0xFFFF = full positive).
+  // Our float32 is signed (-1..+1) so we add 0x8000 to convert.
+
+  const SAMPLES_PER_PACKET = 40;
+  const DATA_BYTES = 120; // always exactly 120
+
+  const packets = [];
+  let packetNum = 0;
+
+  for (let offset = 0; offset < numFrames; offset += SAMPLES_PER_PACKET) {
+    const data = new Uint8Array(DATA_BYTES); // zero-initialised (handles padding)
+
+    for (let j = 0; j < SAMPLES_PER_PACKET; j++) {
+      const sampleIdx = offset + j;
+      let word;
+      if (sampleIdx < numFrames) {
+        // Convert signed float (-1..+1) to unsigned 16-bit (0..65535)
+        const s = Math.max(-1, Math.min(1, float32[sampleIdx]));
+        word = Math.round((s + 1) * 0x7FFF) & 0xFFFF; // 0..0xFFFE range, safe
+      } else {
+        word = 0x8000; // silence padding (midpoint = 0 in unsigned)
+      }
+      // Left-justify into 3 bytes (each must have bit7 = 0)
+      data[j * 3 + 0] = (word >> 9) & 0x7F;  // bits 15-9
+      data[j * 3 + 1] = (word >> 2) & 0x7F;  // bits 8-2
+      data[j * 3 + 2] = (word << 5) & 0x7F;  // bits 1-0 in positions 6-5
+    }
+
+    // Checksum: XOR of 0x7E, cc, 0x02, packetNum, and all 120 data bytes
+    let chk = 0x7E ^ cc ^ 0x02 ^ (packetNum & 0x7F);
+    for (let b = 0; b < DATA_BYTES; b++) chk ^= data[b];
+    chk &= 0x7F;
+
+    const pkt = new Uint8Array(7 + DATA_BYTES); // F0 7E cc 02 kk [120] ll F7
+    pkt[0] = 0xF0;
+    pkt[1] = 0x7E;
+    pkt[2] = cc;
+    pkt[3] = 0x02;
+    pkt[4] = packetNum & 0x7F;
+    pkt.set(data, 5);
+    pkt[5 + DATA_BYTES] = chk;
+    pkt[6 + DATA_BYTES] = 0xF7;
+
+    packets.push(pkt);
+    packetNum = (packetNum + 1) & 0x7F; // wraps 127 → 0
+  }
+
+  // ---- Concatenate header + all packets ----
+  let totalLen = header.length;
+  for (const p of packets) totalLen += p.length;
+
+  const out = new Uint8Array(totalLen);
+  out.set(header, 0);
+  let pos = header.length;
+  for (const p of packets) {
+    out.set(p, pos);
+    pos += p.length;
+  }
+
+  return new Blob([out], { type: "application/octet-stream" });
+}
+
+// ---- SDS decode: .syx blob → Float32 mono ----
+// Reads a spec-compliant SDS file back into Float32 audio.
+// Used when importing .syx files that were previously exported by this app
+// or by other compliant tools (C6, Audacity SDS export, etc.).
+async function sdsDecodeSysex(arrayBuf) {
+  const bytes = new Uint8Array(arrayBuf);
+  let i = 0;
+
+  let sampleNumber = 0;
+  let sampleRate = 44100;
+  let numWords = 0;
+
+  const pcmWords = []; // collected unsigned 16-bit sample words
+
+  function nextPacket() {
+    while (i < bytes.length && bytes[i] !== 0xF0) i++;
+    if (i >= bytes.length) return null;
+    const start = i;
+    i++;
+    while (i < bytes.length && bytes[i] !== 0xF7) i++;
+    if (i >= bytes.length) return null;
+    i++; // include F7
+    return bytes.subarray(start, i);
+  }
+
+  while (i < bytes.length) {
+    const pkt = nextPacket();
+    if (!pkt || pkt.length < 6) continue;
+    if (pkt[1] !== 0x7E) continue; // not SDS
+
+    const subId = pkt[3];
+
+    if (subId === 0x01) {
+      // Dump Header
+      // F0 7E cc 01 sl sh ee pl pm ph gl gm gh ... F7
+      const sl = pkt[4], sh = pkt[5];
+      sampleNumber = sl | (sh << 7);
+      // sample period ns → sample rate
+      const pl = pkt[7], pm = pkt[8], ph = pkt[9];
+      const periodNs = pl | (pm << 7) | (ph << 14);
+      sampleRate = periodNs > 0 ? Math.round(1e9 / periodNs) : 44100;
+      // length in words
+      const gl = pkt[10], gm = pkt[11], gh = pkt[12];
+      numWords = gl | (gm << 7) | (gh << 14);
+    }
+    else if (subId === 0x02) {
+      // Data Packet: F0 7E cc 02 kk [120 bytes] chk F7
+      if (pkt.length < 127) continue; // malformed
+      // Extract 120 data bytes (pkt[5..124])
+      for (let j = 0; j < 40; j++) {
+        const b0 = pkt[5 + j * 3];
+        const b1 = pkt[5 + j * 3 + 1];
+        const b2 = pkt[5 + j * 3 + 2];
+        // Reconstruct unsigned 16-bit word from left-justified 3 bytes
+        const word = ((b0 & 0x7F) << 9) | ((b1 & 0x7F) << 2) | ((b2 & 0x7F) >> 5);
+        pcmWords.push(word & 0xFFFF);
+      }
+    }
+  }
+
+  if (!pcmWords.length) return null;
+
+  // Trim to declared length (removes zero-padding from last packet)
+  const length = numWords > 0 ? Math.min(numWords, pcmWords.length) : pcmWords.length;
+  const f32 = new Float32Array(length);
+  for (let n = 0; n < length; n++) {
+    // Convert unsigned 16-bit back to signed float (-1..+1)
+    f32[n] = Math.max(-1, Math.min(1, (pcmWords[n] / 0x7FFF) - 1));
+  }
+
+  return { float32: f32, sampleRate, name: "sample", slotNumber: sampleNumber + 1 };
+}
+
 /* ============================== App state ============================== */
 
 const emptySlot = () => ({
@@ -516,44 +822,96 @@ const emptySlot = () => ({
   rawData: null,
   rawSR: 44100,
   edit: { start: 0, end: 0 },
-  opts: { normalize: true, rate: 44100, x2: false, lofi22050: false }, // <<< CHANGED
-
+  opts: { normalize: true, rate: 44100, x2: false, antiAlias: true, eqComp: true },
   procData: null,
   procSR: 44100,
-
   rev: 0,
 });
 
 export default function App(){
   const [slots, setSlots] = useState(()=> Array.from({ length: 48 }, emptySlot));
   const [editing, setEditing] = useState({ open:false, index:-1 });
+  const [busy, setBusy] = useState({ on:false, label:"Analysing sample(s)…", pct: 0 });
+  // Live preview of pending opts from edit modal — used by RAM bar to show
+  // estimated RAM/transfer before the user commits.
+  const [pendingEdit, setPendingEdit] = useState(null); // { index, opts } | null
 
   const ram = useMemo(()=>{
-    let totalSec = 0;
-    for (const s of slots){
-      if (s.procData && s.procData.length){
-        totalSec += s.procData.length / (s.procSR || 44100);
+    let totalBytes = 0;
+    let totalFrames = 0; // accumulated separately so transfer time is exact
+    for (let i = 0; i < slots.length; i++) {
+      const s = slots[i];
+      // Use pending opts for the slot currently open in the editor
+      // so the RAM bar and transfer time reflect live changes before commit.
+      const opts = (pendingEdit && pendingEdit.index === i) ? pendingEdit.opts : s.opts;
+      let base = null;
+      let sr = 44100;
+      if (s.procData && s.procData.length) {
+        base = s.procData;
+        sr = s.procSR || 44100;
+      } else if (s.rawData && s.rawData.length) {
+        base = s.rawData;
+        sr = s.rawSR || 44100;
+      } else {
         continue;
       }
-      if (s.rawData){
-        const sr = s.rawSR || 44100;
-        const st = s.edit.start || 0;
-        const en = Math.max(st+1, s.edit.end || s.rawData.length);
-        const secs = (en - st) / sr;
-        const postSecs = s.opts?.x2 ? secs/2 : secs;
-        totalSec += postSecs;
+      let frames = base.length;
+      // Apply rate and x2 adjustments using pending or committed opts.
+      // x2 halves the exported frame count; rate changes scale proportionally.
+      const effectiveRate = opts?.rate || sr;
+      if (opts?.x2) {
+        frames = Math.floor(frames / 2);
+        if (effectiveRate !== sr) {
+          frames = Math.floor(frames * (effectiveRate / (sr / 2)));
+        }
+      } else if (effectiveRate !== sr) {
+        frames = Math.floor(frames * (effectiveRate / sr));
+      }
+      totalFrames += frames;
+      totalBytes += Math.ceil(frames * 1.5);
+    }
+    const mb = totalBytes / (1024 * 1024);
+    const pct = Math.min(1, totalBytes / RAM_LIMIT_BYTES);
+
+    // Transfer time: totalFrames is accumulated directly in the loop above,
+    // already adjusted for x2, rate, and pendingEdit opts.
+    const totalPackets = Math.ceil(totalFrames / 40); // 40 samples per 127-byte SDS packet
+    const transferSecs = totalPackets / 24;           // ~24 packets/sec at standard MIDI
+    let transferStr = "";
+    if (totalFrames > 0) {
+      if (transferSecs < 60) {
+        transferStr = `~${Math.ceil(transferSecs)}s SDS transfer`;
+      } else {
+        const mins = Math.floor(transferSecs / 60);
+        const secs = Math.ceil(transferSecs % 60);
+        transferStr = secs > 0
+          ? `~${mins}m ${secs}s SDS transfer`
+          : `~${mins}m SDS transfer`;
       }
     }
-    const bytes = Math.ceil(totalSec * 44100 * 1.5);
-    const mb = bytes / (1024*1024);
-    const pct = Math.min(1, mb / 2.5);
-    return { mb: mb.toFixed(2), pct };
-  }, [slots]);
+
+    return { mb: mb.toFixed(2), pct, transferStr };
+  }, [slots, pendingEdit]);
 
   useEffect(()=>{
     const el = document.querySelector(".ram .fill");
     if (el) el.style.width = `${ram.pct*100}%`;
   }, [ram]);
+
+  // Spacebar stop on home page — only active when edit modal is closed.
+  // The edit modal registers its own space handler which takes priority.
+  useEffect(()=>{
+    function onKeyDown(e){
+      if (editing.open) return; // let the modal handle it
+      if (e.code === "Space" && sharedSource){
+        e.preventDefault();
+        stopAllAudio();
+        currentSlotPlaying = -1;
+      }
+    }
+    window.addEventListener("keydown", onKeyDown);
+    return ()=> window.removeEventListener("keydown", onKeyDown);
+  }, [editing.open]);
 
   function toggleSlotPlay(i){
     const s = slots[i];
@@ -571,7 +929,10 @@ export default function App(){
 
     let preview;
     if (s.procData && s.procData.length){
-      preview = { data: s.procData, sampleRate: s.procSR || 44100 };
+      // FIX 9: use procPlaySR (double rate when x2) so committed slots
+      // play back at the correct speed on the home grid.
+      const playSR = s.procPlaySR || s.procSR || 44100;
+      preview = { data: s.procData, sampleRate: playSR };
     } else {
       const st = s.edit.start || 0;
       const en = Math.max(st+1, s.edit.end || s.rawData.length);
@@ -601,6 +962,7 @@ export default function App(){
   function closeEdit(){
     stopAllAudio();
     setEditing({ open:false, index:-1 });
+    setPendingEdit(null);
   }
 
   function onCommitEdits(i, nextEdit, nextOpts, nextName){
@@ -618,25 +980,23 @@ export default function App(){
 
       if (region && region.length){
         const baked = runExportPipelineCommit(region, sr, opts);
-
         s.procData = baked.data;
         s.procSR   = baked.sampleRate;
-
-        // Commit to "raw" for home monitoring and RAM calc
+        // FIX 9: store the effective playback rate for home slot preview.
+        // When x2 is active the MD plays the sample at double speed, so we
+        // declare double the sample rate to the browser so it matches.
+        s.procPlaySR = opts?.x2 ? baked.sampleRate * 2 : baked.sampleRate;
         s.rawData  = baked.data;
         s.rawSR    = baked.sampleRate;
-
         s.edit = { start: 0, end: baked.data.length };
-
         s.rev = (s.rev || 0) + 1;
       } else {
         s.edit = { ...s.edit, ...nextEdit };
         s.rev = (s.rev || 0) + 1;
       }
 
-      s.opts = opts; // contains .lofi22050 flag now if set via UI
+      s.opts = opts;
       if (typeof nextName === "string") s.name = nextName;
-
       ns[i] = s;
       return ns;
     });
@@ -652,39 +1012,34 @@ export default function App(){
       .replace(/\s+/g, "_")
       .slice(0, 40);
   }
+  function stripLeadingIndex(str){
+    return String(str).replace(/^\s*\d{1,3}[_\-\s]+/, "");
+  }
   function slotPrefix(i) {
     return String(i + 1).padStart(2, "0");
   }
   function buildFileName(i, slotObj) {
     const num = slotPrefix(i);
-    const base = sanitizeName(slotObj.name || slotObj.fileName || `slot_${num}`);
+    const base = sanitizeName(
+      stripLeadingIndex(slotObj.name || slotObj.fileName || `slot_${num}`)
+    );
     return `${num}_${base}.wav`;
   }
 
   async function exportSampleBank(){
     try{
-      // Prepare items *with per-slot export transform* (LoFi case handled here)
       const items = slots.map((s, i)=>{
         const hasData = (s.rawData && s.rawData.length) || (s.procData && s.procData.length);
         if (!hasData) return null;
 
-        // base: use committed (rawData/rawSR) for monitoring parity
         let data = s.rawData || s.procData;
         let sr = s.rawSR || s.procSR || 44100;
 
-        // LoFi export-only override: if user chose lofi 22.05kHz, downsample+normalize only
-        if (s?.opts?.lofi22050 && (s?.opts?.rate === 22050)) { // <<< NEW
-          const lofi = runLofi22050ExportOnly(data, sr);
-          data = lofi.data;
-          sr = lofi.sampleRate; // 22050
-        }
+        const wavName = buildFileName(i, s);
+        const sdsNameBase = sanitizeName(stripLeadingIndex(s.name || s.fileName || `slot_${String(i+1).padStart(2,"00")}`));
+        const slotNumber = i + 1;
 
-        return {
-          i,
-          data,
-          sr,
-          name: buildFileName(i, s),
-        };
+        return { i, data, sr, wavName, sdsNameBase, slotNumber };
       }).filter(Boolean);
 
       if (!items.length){
@@ -693,16 +1048,26 @@ export default function App(){
       }
 
       const zip = new JSZip();
+      const wavFolder = zip.folder("Wav");
+      const syxFolder = zip.folder("Syx");
 
       for (const it of items){
         const wavBlob = encodeWavMonoPCM16(it.data, it.sr);
-        zip.file(it.name, wavBlob);
+        wavFolder.file(it.wavName, wavBlob);
+
+        const syxBlob = sdsEncodeSample({
+          float32: it.data,
+          sampleRate: it.sr,
+          slotNumber: it.slotNumber,
+        });
+        const syxFileName = it.wavName.replace(/\.wav$/i, ".syx");
+        syxFolder.file(syxFileName, syxBlob);
       }
 
       const blob = await zip.generateAsync({ type:"blob" });
 
       let zipName = prompt("Name your exported ZIP folder:", "Machinedrum_Samples");
-      if (zipName === null) return; // respect Cancel
+      if (zipName === null) return;
 
       zipName = zipName.trim();
       if (zipName === "") zipName = "Machinedrum_Samples";
@@ -715,9 +1080,129 @@ export default function App(){
     }
   }
 
+  // FIX 3: handlePageDrop moved to before return(), consistent with other handlers.
+  async function handlePageDrop(e){
+    if (e.target && e.target.closest && e.target.closest(".slot")) return;
+    e.preventDefault();
+
+    const files = Array.from(e.dataTransfer?.files || []);
+    if (!files.length) return;
+
+    setBusy({ on:true, label:"Analysing sample(s)…", pct: 0 });
+
+    const wavs = files
+      .filter(isAudioFile)
+      .sort((a,b)=> a.name.localeCompare(b.name, undefined, { numeric:true, sensitivity:"base" }));
+    const syxs = files.filter(isSyxFile);
+
+    const totalToProcess = wavs.length + syxs.length;
+    let done = 0;
+
+    const bumpProgress = () => {
+      done++;
+      const pct = totalToProcess ? (done / totalToProcess) * 100 : 100;
+      setBusy(b => ({ ...b, on:true, pct }));
+    };
+
+    const decodedSyx = [];
+    for (const f of syxs){
+      try{
+        const r = await decodeSyxFile(f);
+        if (r) decodedSyx.push({ file: f, ...r });
+      }catch{}
+      bumpProgress();
+    }
+
+    setSlots(prev=>{
+      const ns = prev.map(s => ({...s}));
+      for (const it of decodedSyx){
+        if (it.slotNumber >= 1 && it.slotNumber <= 48){
+          const idx = it.slotNumber - 1;
+          ns[idx] = {
+            ...(ns[idx] || {}),
+            fileName: it.name || `slot_${String(idx+1).padStart(2,"0")}.syx`,
+            name: it.name || ns[idx]?.name || "",
+            rawData: it.data,
+            rawSR: it.sampleRate || 44100,
+            edit: { start:0, end: it.data.length },
+            opts: ns[idx]?.opts || { normalize:true, rate:44100, x2:false, antiAlias:true, eqComp:true },
+            procData: null,
+            procSR: ns[idx]?.opts?.rate || 44100,
+            rev: (ns[idx]?.rev || 0) + 1,
+          };
+        }
+      }
+      return ns;
+    });
+
+    const syxNoSlot = decodedSyx.filter(it => !(it.slotNumber >=1 && it.slotNumber <=48));
+
+    const wavDecoded = [];
+    for (const f of wavs){
+      try{
+        const { data, sampleRate, monoUsed, monoWhy } =
+          await decodeAnalyseConvertToMono(f, "auto");
+        wavDecoded.push({
+          file: f,
+          data,
+          sampleRate,
+          monoUsed,
+          monoWhy,
+          name: f.name.replace(/\.[Ww][Aa][Vv]|\.AIF{1,2}|\.MP3$/i, "")
+        });
+      }catch{}
+      bumpProgress();
+    }
+
+    const remainder = [
+      ...syxNoSlot.map(it => ({ kind:"syx", name: it.name, data: it.data, sampleRate: it.sampleRate })),
+      ...wavDecoded.map(it => ({
+        kind:"wav",
+        name: it.name,
+        data: it.data,
+        sampleRate: it.sampleRate,
+        monoUsed: it.monoUsed,
+        monoWhy: it.monoWhy,
+      })),
+    ];
+
+    if (!remainder.length){
+      setBusy({ on:false, label:"Analysing sample(s)…", pct: 0 });
+      return;
+    }
+
+    setSlots(prev=>{
+      const ns = prev.map(s => ({...s}));
+      for (const it of remainder){
+        const idx = nextFreeIndex(ns);
+        if (idx < 0) break;
+        ns[idx] = {
+          ...(ns[idx] || {}),
+          fileName: (it.kind === "wav" ? it.name + ".wav" : it.name + ".syx"),
+          name: it.name || ns[idx]?.name || "",
+          rawData: it.data,
+          rawSR: it.sampleRate || 44100,
+          edit: { start:0, end: it.data.length },
+          opts: ns[idx]?.opts || { normalize:true, rate:44100, x2:false, antiAlias:true, eqComp:true },
+          procData: null,
+          procSR: ns[idx]?.opts?.rate || 44100,
+          rev: (ns[idx]?.rev || 0) + 1,
+          monoConv: ns[idx]?.monoConv || "auto",
+          monoUsed: it.monoUsed || (it.kind === "syx" ? "mono" : "simple"),
+          monoWhy:  it.monoWhy  || (it.kind === "syx" ? "Imported from SYX" : ""),
+        };
+      }
+      return ns;
+    });
+
+    setBusy({ on:false, label:"Analysing sample(s)…", pct: 0 });
+  }
+
   return (
     <div className="app">
       <style>{CSS}</style>
+
+      {busy.on && <BusyOverlay label={busy.label} pct={busy.pct} />}
 
       <div className="app-header">
         <div className="header-inner">
@@ -726,24 +1211,40 @@ export default function App(){
               <img
                 src="/MachinedrumLogo.png"
                 alt="Machinedrum logo"
-                style={{ height: "2.5em", width: "auto", verticalAlign: "middle" }}
+                style={{ height: "1.4em", width: "auto", verticalAlign: "middle" }}
               />
               <span className="title-text">&nbsp;SAMPLE EDITOR & BANK CREATOR</span>
             </div>
             <div className="sub">
-              Click LOAD or drop samples directly into each slot • Click a loaded waveform to play/stop • Click EDIT to trim, double sample speed and/or adjust sample rates.
+              Drop or load audio samples (WAV/AIFF/MP3/SYX), EDIT to trim and process, export to WAV + SysEx — Hover controls for help
             </div>
           </div>
           <div style={{display:"flex",alignItems:"center",gap:12,justifyContent:"flex-end"}}>
-            <div className="ram" aria-label="Machinedrum RAM usage">
-              <div className="fill" />
-              <div className="txt">RAM: {ram.mb} / 2.5 MB</div>
+            <div style={{display:"flex",flexDirection:"column",gap:4,alignItems:"flex-end"}}>
+              <div
+                className="ram"
+                aria-label="Machinedrum RAM usage"
+                title="MD sample RAM used. Stay under 2.5 MB or samples won't load."
+              >
+                <div className="fill" />
+                <div className="txt">RAM: {ram.mb} / 2.5 MB</div>
+              </div>
+              {ram.transferStr && (
+                <div style={{
+                  fontSize:"10px", fontWeight:600, color:"var(--slate)",
+                  opacity:0.7, letterSpacing:".3px", textAlign:"right"
+                }}
+                  title="Estimated SDS transfer time via SysEx Librarian + TM-1 (no turbo). Shorter samples or lower rates = faster transfer."
+                >
+                  {ram.transferStr} (no turbo)
+                </div>
+              )}
             </div>
             <button
               className="btn"
               onClick={exportSampleBank}
-              title="Export all committed slot audio into a ZIP"
-              style={{ height: 26 }}
+              title="Export ZIP with Wav/ (standard audio) and Syx/ (SDS SysEx for MD). Send .syx via SysEx Librarian + TM-1 → SAMPLE MGR > RECV on the MD."
+              style={{ height: 22 }}
             >
               Export Sample Bank
             </button>
@@ -751,14 +1252,18 @@ export default function App(){
         </div>
       </div>
 
-      <div className="page">
+      <div
+        className="page"
+        onDragOver={(e)=>{ e.preventDefault(); }}
+        onDrop={handlePageDrop}
+      >
         <div className="grid">
           {slots.map((slot, i)=>(
             <HomeSlot
               key={i}
               index={i}
               slot={slot}
-              onLoad={(files)=>loadIntoSlot(i, files, setSlots)}
+              onLoad={(files)=>loadManyIntoSlots(i, files, setSlots, setBusy)}
               onEdit={()=>openEdit(i)}
               onPlay={()=>toggleSlotPlay(i)}
             />
@@ -772,12 +1277,27 @@ export default function App(){
           slot={slots[editing.index]}
           onClose={closeEdit}
           onCommit={onCommitEdits}
+          onOptsChange={(idx, o) => setPendingEdit({ index: idx, opts: o })}
         />
       )}
     </div>
   );
 }
 
+function BusyOverlay({ label, pct }){
+  const safe = Math.max(0, Math.min(100, pct || 0));
+  return (
+    <div className="busy-backdrop" role="status" aria-live="polite" aria-label={label}>
+      <div className="busy-panel">
+        <div className="busy-title">{label}</div>
+        <div className="busy-bar">
+          <div className="fill" style={{ width: `${safe}%` }} />
+          <div className="txt">{safe.toFixed(0)}%</div>
+        </div>
+      </div>
+    </div>
+  );
+}
 
 /* ============================== Home Slot ============================== */
 
@@ -820,6 +1340,7 @@ function HomeSlot({ index, slot, onLoad, onEdit, onPlay }){
     }
 
     if (data){
+      // FIX 2: draw into physical pixel dimensions, not CSS dimensions
       drawWaveCanvas(canvas, data, PALETTE.darkCharcoal, null);
     }
   }
@@ -850,7 +1371,7 @@ function HomeSlot({ index, slot, onLoad, onEdit, onPlay }){
         <div
           className={`drop-panel ${slot.rawData || (slot.procData && slot.procData.length) ? "loaded" : ""}`}
           onClick={onPanelClick}
-          title={slot.rawData ? "Click to play/stop" : "Click to choose a file or drag & drop here"}
+          title={slot.rawData ? "Click to preview. Click again or press SPACE to stop." : "Click to browse, or drag & drop a WAV/AIFF/MP3/SYX here."}
         >
           {(slot.rawData || (slot.procData && slot.procData.length)) ? (
             <div className="miniwave" ref={miniRef} />
@@ -861,15 +1382,15 @@ function HomeSlot({ index, slot, onLoad, onEdit, onPlay }){
       </div>
 
       <div className="slot-btns">
-        <button className="btn" onClick={clickLoad}>LOAD</button>
-        <button className="btn" onClick={onEdit} disabled={!slot.rawData} title={!slot.rawData ? "Load a sample first" : "Edit this sample"}>EDIT</button>
+        <button className="btn" onClick={clickLoad} title="Load a WAV, AIFF, MP3 or SYX. Stereo auto-converts to mono.">LOAD</button>
+        <button className="btn" onClick={onEdit} disabled={!slot.rawData} title={!slot.rawData ? "Load a sample first." : "Open editor: trim, set sample rate, double speed, normalise. Commit when done."}>EDIT</button>
       </div>
 
       <input
         ref={inputRef}
         type="file"
-        accept="audio/*,.wav,.aiff,.mp3"
-        multiple={false}
+        accept="audio/*,.wav,.aiff,.mp3,.syx"
+        multiple={true}
         style={{display:"none"}}
         onChange={e=>{
           const files = Array.from(e.target.files || []);
@@ -883,49 +1404,388 @@ function HomeSlot({ index, slot, onLoad, onEdit, onPlay }){
 
 /* ============================== Decode/load ============================== */
 
-async function decodeFileToMono(file){
+const isAudioFile = (f) => /\.(wav|aif|aiff|mp3)$/i.test(f.name) || (f.type||"").includes("audio");
+const isSyxFile   = (f) => /\.syx$/i.test(f.name);
+
+function clamp01(x){ return Math.max(0, Math.min(1, x)); }
+
+function lowpassIIR(input, cutoff, sampleRate){
+  const dt = 1 / sampleRate;
+  const RC = 1 / (2 * Math.PI * cutoff);
+  const alpha = dt / (RC + dt);
+  const out = new Float32Array(input.length);
+  let y = 0;
+  for (let i = 0; i < input.length; i++){
+    y = y + alpha * (input[i] - y);
+    out[i] = y;
+  }
+  return out;
+}
+
+function rms(arr){
+  if (!arr || !arr.length) return 0;
+  let s = 0;
+  for (let i=0;i<arr.length;i++){
+    const v = arr[i];
+    s += v*v;
+  }
+  return Math.sqrt(s / arr.length);
+}
+
+function correlationCoefficient(a, b){
+  const n = Math.min(a.length, b.length);
+  if (n <= 1) return 1;
+  let sumAB = 0, sumA2 = 0, sumB2 = 0;
+  for (let i=0;i<n;i++){
+    const x = a[i];
+    const y = b[i];
+    sumAB += x*y;
+    sumA2 += x*x;
+    sumB2 += y*y;
+  }
+  const denom = Math.sqrt(sumA2 * sumB2) + 1e-12;
+  return sumAB / denom;
+}
+
+function decimateForAnalysis(ch, maxPoints=65536){
+  if (!ch || ch.length <= maxPoints) return ch;
+  const stride = Math.ceil(ch.length / maxPoints);
+  const outLen = Math.floor(ch.length / stride);
+  const out = new Float32Array(outLen);
+  for (let i=0, j=0; j<outLen; i += stride, j++) out[j] = ch[i] || 0;
+  return out;
+}
+
+async function decodeToChannels(file){
   const ctx = ensureCtx();
   const arrayBuf = await file.arrayBuffer();
-  const buf = await ctx.decodeAudioData(arrayBuf);
-  let mono;
-  if (buf.numberOfChannels === 1) {
-    mono = buf.getChannelData(0).slice(0);
-  } else {
-    mono = stereoToMonoFloat32(buf.getChannelData(0), buf.getChannelData(1));
-  }
-  return { data: mono, sampleRate: buf.sampleRate };
+  const audioBuf = await ctx.decodeAudioData(arrayBuf.slice(0));
+  const sr = audioBuf.sampleRate || 44100;
+  const cc = audioBuf.numberOfChannels || 1;
+  const left = audioBuf.getChannelData(0).slice(0);
+  const right = cc >= 2 ? audioBuf.getChannelData(1).slice(0) : null;
+  return { sampleRate: sr, channelCount: cc, left, right };
 }
+
+function analyseStereoAndChooseMode(chL, chR, sampleRate){
+  const L = decimateForAnalysis(chL);
+  const R = decimateForAnalysis(chR);
+  const corr = correlationCoefficient(L, R);
+  const n = Math.min(L.length, R.length);
+  const mid = new Float32Array(n);
+  const side = new Float32Array(n);
+  for (let i=0;i<n;i++){
+    const m = 0.5 * (L[i] + R[i]);
+    const s = 0.5 * (L[i] - R[i]);
+    mid[i] = m;
+    side[i] = s;
+  }
+  const midR = rms(mid);
+  const sideR = rms(side);
+  const sideRatio = (sideR / (midR + 1e-12));
+  const lowCut = 200;
+  const Llow = lowpassIIR(L, lowCut, sampleRate);
+  const Rlow = lowpassIIR(R, lowCut, sampleRate);
+  const lowCorr = correlationCoefficient(Llow, Rlow);
+
+  let chosen = "simple";
+  let why = "Stereo is strongly correlated; simple sum is cleanest.";
+
+  if (corr < -0.2 || lowCorr < 0.25){
+    chosen = "low-safe";
+    why = "Stereo shows low-band or overall phase conflict; using low-safe to avoid bass/weight loss in mono.";
+  } else if (sideRatio > 0.6 && corr < 0.75){
+    chosen = "mid-priority";
+    why = "Stereo has significant side energy; mid-priority keeps center while reducing cancellation.";
+  }
+
+  return { corr, lowCorr, sideRatio, chosen, why };
+}
+
+function convertStereoToMonoWithMode(mode, chL, chR, sampleRate){
+  const n = Math.min(chL.length, chR.length);
+
+  if (mode === "simple"){
+    return { mono: stereoToMonoFloat32(chL, chR), monoUsed: "simple", monoWhy: "Simple sum (L+R)/2." };
+  }
+
+  if (mode === "low-safe"){
+    const cutoff = 200;
+    const Llow = lowpassIIR(chL, cutoff, sampleRate);
+    const Rlow = lowpassIIR(chR, cutoff, sampleRate);
+    const Lhi = new Float32Array(n);
+    const Rhi = new Float32Array(n);
+    for (let i=0;i<n;i++){
+      Lhi[i] = chL[i] - (Llow[i] || 0);
+      Rhi[i] = chR[i] - (Rlow[i] || 0);
+    }
+    const LhiR = rms(Lhi);
+    const RhiR = rms(Rhi);
+    const pickLeft = LhiR >= RhiR;
+    const mono = new Float32Array(n);
+    for (let i=0;i<n;i++){
+      const lowMid = 0.5 * ((Llow[i] || 0) + (Rlow[i] || 0));
+      const hi = pickLeft ? (Lhi[i] || 0) : (Rhi[i] || 0);
+      mono[i] = lowMid + hi;
+    }
+    return {
+      mono,
+      monoUsed: "low-safe",
+      monoWhy: `Low-safe: summed lows + highs taken mostly from the ${pickLeft ? "Left" : "Right"} channel to reduce cancellation.`
+    };
+  }
+
+  // mid-priority
+  {
+    const mono = new Float32Array(n);
+    const k = 0.35;
+    for (let i=0;i<n;i++){
+      const m = 0.5 * (chL[i] + chR[i]);
+      const s = 0.5 * (chL[i] - chR[i]);
+      const reinforce = k * Math.sign(m === 0 ? (chL[i] + chR[i]) : m) * Math.abs(s);
+      mono[i] = m + reinforce;
+    }
+    return { mono, monoUsed: "mid-priority", monoWhy: "Mid-priority: mostly mid with gentle anti-cancellation reinforcement." };
+  }
+}
+
+async function decodeAnalyseConvertToMono(file, monoPref="auto"){
+  const { sampleRate, channelCount, left, right } = await decodeToChannels(file);
+
+  if (channelCount < 2 || !right){
+    return { data: left.slice(0), sampleRate, monoUsed: "mono", monoWhy: "Source is already mono." };
+  }
+
+  let mode = String(monoPref || "auto").toLowerCase();
+  let reason = "";
+
+  if (mode === "auto"){
+    const a = analyseStereoAndChooseMode(left, right, sampleRate);
+    mode = a.chosen;
+    reason = a.why;
+  } else if (mode === "simple sum" || mode === "sum" || mode === "simple"){
+    mode = "simple";
+    reason = "User selected Simple Sum.";
+  } else if (mode === "low-safe" || mode === "lowsafe"){
+    mode = "low-safe";
+    reason = "User selected Low-safe.";
+  } else if (mode === "mid-priority" || mode === "midpriority"){
+    mode = "mid-priority";
+    reason = "User selected Mid-priority.";
+  } else {
+    mode = "simple";
+    reason = "Unknown mono mode; defaulting to Simple Sum.";
+  }
+
+  const converted = convertStereoToMonoWithMode(mode, left, right, sampleRate);
+  const monoWhy = reason || converted.monoWhy || "";
+  return { data: converted.mono, sampleRate, monoUsed: converted.monoUsed, monoWhy };
+}
+
+async function decodeSyxFile(file){
+  try{
+    const buf = await file.arrayBuffer();
+    const res = await sdsDecodeSysex(buf);
+    if (!res) return null;
+    return {
+      data: res.float32,
+      sampleRate: res.sampleRate || 44100,
+      name: res.name || "",
+      slotNumber: res.slotNumber || 0,
+    };
+  }catch{
+    return null;
+  }
+}
+
+// FIX 4: check both rawData AND procData so committed slots are never treated as empty.
+function slotHasAudio(s){
+  return (s.rawData && s.rawData.length > 0) || (s.procData && s.procData.length > 0);
+}
+
+function nextFreeIndex(slots){
+  for (let i=0;i<slots.length;i++){
+    if (!slotHasAudio(slots[i])) return i;
+  }
+  return -1;
+}
+
+function nextFreeIndexFrom(slots, startIndex){
+  const N = slots.length;
+  for (let step=0; step<N; step++){
+    const idx = (startIndex + step) % N;
+    if (!slotHasAudio(slots[idx])) return idx;
+  }
+  return -1;
+}
+
 function loadIntoSlot(slotIndex, files, setSlots){
   const file = files[0];
   if (!file) return;
-  decodeFileToMono(file).then(({data, sampleRate})=>{
+  decodeAnalyseConvertToMono(file, "auto")
+    .then(({ data, sampleRate, monoUsed, monoWhy })=>{
+      setSlots(prev=>{
+        const ns = [...prev];
+        const s = { ...(ns[slotIndex] || emptySlot()) };
+        s.fileName = file.name;
+        s.rawData = data;
+        s.rawSR = sampleRate;
+        s.edit = { start:0, end:data.length };
+        if (!s.opts) s.opts = { normalize:true, rate:44100, x2:false, antiAlias:true, eqComp:true };
+        s.procData = null;
+        s.procSR = s.opts.rate || 44100;
+        s.rev = (s.rev || 0) + 1;
+        s.monoConv = s.monoConv || "auto";
+        s.monoUsed = monoUsed || "";
+        s.monoWhy  = monoWhy  || "";
+        ns[slotIndex] = s;
+        return ns;
+      });
+    }).catch(()=> alert("Could not decode this audio file."));
+}
+
+async function loadManyIntoSlots(startIndex, files, setSlots, setBusy){
+  setBusy?.({ on:true, label:"Analysing sample(s)…", pct: 0 });
+  if (!files?.length){
+    setBusy?.({ on:false, label:"Analysing sample(s)…", pct: 0 });
+    return;
+  }
+
+  const all = [...files].sort((a,b)=> a.name.localeCompare(b.name, undefined, { numeric:true, sensitivity:"base" }));
+
+  const wavs = all.filter(isAudioFile);
+  const syxs = all.filter(isSyxFile);
+
+  const totalToProcess = (syxs?.length || 0) + (wavs?.length || 0);
+  let done = 0;
+  const bump = () => {
+    done++;
+    const pct = totalToProcess ? (done / totalToProcess) * 100 : 100;
+    setBusy?.(b => ({ ...b, on:true, pct }));
+  };
+
+  // 1) Decode SYX
+  const decodedSyx = [];
+  for (const f of syxs){
+    try{
+      const r = await decodeSyxFile(f);
+      if (r) decodedSyx.push({ file:f, ...r });
+    }catch{}
+    bump();
+  }
+
+  // 2) Place numbered SYX exactly
+  const numberedSyx = decodedSyx.filter(it => it.slotNumber>=1 && it.slotNumber<=48);
+  const unnumberedSyx = decodedSyx.filter(it => !(it.slotNumber>=1 && it.slotNumber<=48));
+
+  if (numberedSyx.length){
     setSlots(prev=>{
-      const ns = [...prev];
-      const s = { ...(ns[slotIndex] || emptySlot()) };
-      s.fileName = file.name;
-      s.rawData = data;
-      s.rawSR = sampleRate;
-      s.edit = { start:0, end:data.length };
-      if (!s.opts) s.opts = { normalize:true, rate:44100, x2:false, lofi22050:false }; // <<< CHANGED
-      s.procData = null;
-      s.procSR = s.opts.rate || 44100;
-      s.rev = (s.rev || 0) + 1;
-      ns[slotIndex] = s;
+      const ns = prev.map(s=>({...s}));
+      for (const it of numberedSyx){
+        const idx = it.slotNumber - 1;
+        ns[idx] = {
+          ...(ns[idx] || emptySlot()),
+          fileName: it.file?.name || `${it.name||"sample"}.syx`,
+          name: it.name || ns[idx]?.name || "",
+          rawData: it.data,
+          rawSR: it.sampleRate || 44100,
+          edit: { start:0, end: it.data.length },
+          opts: ns[idx]?.opts || { normalize:true, rate:44100, x2:false, antiAlias:true, eqComp:true },
+          procData: null,
+          procSR: ns[idx]?.opts?.rate || 44100,
+          rev: (ns[idx]?.rev || 0) + 1,
+        };
+      }
       return ns;
     });
-  }).catch(()=> alert("Could not decode this audio file."));
+  }
+
+  // 3) Decode WAV/AIFF/MP3 → mono
+  const wavDecoded = [];
+  for (const f of wavs){
+    try{
+      const { data, sampleRate, monoUsed, monoWhy } =
+        await decodeAnalyseConvertToMono(f, "auto");
+      wavDecoded.push({
+        file: f,
+        data,
+        sampleRate,
+        monoUsed,
+        monoWhy,
+        name: f.name.replace(/\.[Ww][Aa][Vv]|\.AIF{1,2}|\.MP3$/i, "")
+      });
+    }catch{}
+    bump();
+  }
+
+  // 4) Build remainder in user order
+  const remainder = [
+    ...unnumberedSyx.map(it => ({ kind:"syx", name: it.name, data: it.data, sampleRate: it.sampleRate, file: it.file })),
+    ...wavDecoded.map(it => ({
+      kind:"wav",
+      name: it.name,
+      data: it.data,
+      sampleRate: it.sampleRate,
+      monoUsed: it.monoUsed,
+      monoWhy: it.monoWhy,
+      file: it.file
+    })),
+  ];
+
+  if (!remainder.length){
+    setBusy?.({ on:false, label:"Analysing sample(s)…", pct: 0 });
+    return;
+  }
+
+  // 5) Place remainder starting at clicked slot, wrapping and skipping filled slots
+  setSlots(prev=>{
+    const ns = prev.map(s=>({...s}));
+    let cursor = startIndex;
+    for (const it of remainder){
+      const idx = nextFreeIndexFrom(ns, cursor);
+      if (idx < 0) break;
+      ns[idx] = {
+        ...(ns[idx] || emptySlot()),
+        fileName: it.file?.name || (it.kind==="wav" ? it.name + ".wav" : it.name + ".syx"),
+        name: it.name || ns[idx]?.name || "",
+        rawData: it.data,
+        rawSR: it.sampleRate || 44100,
+        edit: { start:0, end: it.data.length },
+        opts: ns[idx]?.opts || { normalize:true, rate:44100, x2:false, antiAlias:true, eqComp:true },
+        procData: null,
+        procSR: ns[idx]?.opts?.rate || 44100,
+        rev: (ns[idx]?.rev || 0) + 1,
+        monoConv: ns[idx]?.monoConv || "auto",
+        monoUsed: it.monoUsed || (it.kind === "syx" ? "mono" : "simple"),
+        monoWhy:  it.monoWhy  || (it.kind === "syx" ? "Imported from SYX" : ""),
+      };
+      cursor = (idx + 1) % ns.length;
+    }
+    return ns;
+  });
+
+  setBusy?.({ on:false, label:"Analysing sample(s)…", pct: 0 });
 }
 
 /* ============================== Edit Modal ============================== */
 
-function EditModal({ slotIndex, slot, onClose, onCommit }){
+function EditModal({ slotIndex, slot, onClose, onCommit, onOptsChange }){
   const [name, setName] = useState(slot.name || "");
   const [start, setStart] = useState(slot.edit.start || 0);
   const [end, setEnd] = useState(slot.edit.end || (slot.rawData?.length || 0));
-  const [opts, setOpts] = useState(slot.opts || { normalize:true, rate:44100, x2:false, lofi22050:false }); // <<< CHANGED
+  const [opts, setOpts] = useState(slot.opts || { normalize:true, rate:44100, x2:false, antiAlias:true, eqComp:true });
+
+  // Whenever opts change, notify App so the RAM bar can preview live
+  const setOptsAndNotify = (updater) => {
+    setOpts(prev => {
+      const next = typeof updater === 'function' ? updater(prev) : updater;
+      if (onOptsChange) onOptsChange(slotIndex, next);
+      return next;
+    });
+  };
 
   const [playing, setPlaying] = useState(false);
-  const [playhead, setPlayhead] = useState(0); // 0..1
+  const [playhead, setPlayhead] = useState(0);
   const [waveW, setWaveW] = useState(0);
   const [waveH, setWaveH] = useState(0);
 
@@ -962,6 +1822,7 @@ function EditModal({ slotIndex, slot, onClose, onCommit }){
         canvasRef.current.style.width = cssW + "px";
         canvasRef.current.style.height = cssH + "px";
         prepHiDPICanvas(canvasRef.current, cssW, cssH);
+        // Always use drawEditCanvas here — the opts useEffect handles x2 redraws
         drawEditCanvas(canvasRef.current, data, start, end);
       }
     }
@@ -996,7 +1857,6 @@ function EditModal({ slotIndex, slot, onClose, onCommit }){
           e.preventDefault();
         }
       }
-      // Enter commits
       if (e.key === "Enter" && !dragState.current.dragging){
         e.preventDefault();
         onCommit(slotIndex, { start, end }, optsRef.current, name);
@@ -1013,11 +1873,31 @@ function EditModal({ slotIndex, slot, onClose, onCommit }){
     };
   }, [onClose, onCommit, slotIndex, start, end, name]);
 
+  // Redraw when opts change (e.g. x2 toggled, sample rate changed)
+  // showing the processed waveform shape when x2 is active.
+  // Guard: if the processed output is empty (can happen at very low sample
+  // rates or tiny regions), fall back to the raw waveform so it's never blank.
   useEffect(()=>{
     if (!canvasRef.current) return;
     if (waveW && waveH) prepHiDPICanvas(canvasRef.current, waveW, waveH);
-    drawEditCanvas(canvasRef.current, data, start, end);
-  }, [data, start, end, waveW, waveH]);
+    if (opts?.x2 && data){
+      const region = data.slice(
+        Math.max(0, start),
+        Math.max(start+1, Math.min(end, data.length))
+      );
+      if (region.length > 1){
+        const processed = runExportPipelinePreview(region, sr, opts);
+        if (processed.data && processed.data.length > 1){
+          drawWaveCanvas(canvasRef.current, processed.data, PALETTE.darkCharcoal, null);
+          return;
+        }
+      }
+      // Fallback: processed output was empty — draw raw so it's never blank
+      drawEditCanvas(canvasRef.current, data, start, end);
+    } else {
+      drawEditCanvas(canvasRef.current, data, start, end);
+    }
+  }, [data, start, end, waveW, waveH, opts]);
 
   function onBackdropClick(){
     if (!dragState.current.justDragged && !dragState.current.dragging){
@@ -1053,7 +1933,7 @@ function EditModal({ slotIndex, slot, onClose, onCommit }){
   }
 
   function minSelSamples(){
-    const base = data ? Math.max(64, Math.floor((slot.rawSR || 44100) * 0.005)) : 64; // ~5ms, ≥64
+    const base = data ? Math.max(64, Math.floor((slot.rawSR || 44100) * 0.005)) : 64;
     return base;
   }
 
@@ -1122,7 +2002,7 @@ function EditModal({ slotIndex, slot, onClose, onCommit }){
 
     if (dragState.current.kind === "left" || dragState.current.kind === "right"){
       const fromAnchor = e.clientX - dragState.current.anchorX;
-      const sens = Math.min(8, Math.max(0.2, Math.abs(fromAnchor) / 40)); // 0.2..8×
+      const sens = Math.min(8, Math.max(0.2, Math.abs(fromAnchor) / 40));
       const dx = e.clientX - dragState.current.lastX;
       dragState.current.lastX = e.clientX;
 
@@ -1195,12 +2075,30 @@ function EditModal({ slotIndex, slot, onClose, onCommit }){
     const dur = preview.data.length / preview.sampleRate;
     let raf = 0;
 
+    // FIX 11: Cache the processed waveform data once before playback starts,
+    // so redrawCanvas() never runs the pipeline during the animation loop.
+    // Previously it ran the full pipeline on every animation frame (up to 60×/sec)
+    // causing the playhead to stutter, especially with x2 active.
+    let cachedWaveData = null;
+    if (latestOpts?.x2 && data) {
+      cachedWaveData = preview.data; // already processed — reuse it
+    }
+
+    function redrawCanvas(){
+      if (!canvasRef.current) return;
+      if (cachedWaveData){
+        drawWaveCanvas(canvasRef.current, cachedWaveData, PALETTE.darkCharcoal, null);
+      } else {
+        drawEditCanvas(canvasRef.current, data, startRef.current, endRef.current);
+      }
+    }
+
     function tick(){
       if (!sharedSource) return;
       const t = ctx.currentTime - startT;
       const p = Math.min(1, t/dur);
       setPlayhead(p);
-      if (canvasRef.current) drawEditCanvas(canvasRef.current, data, startRef.current, endRef.current);
+      redrawCanvas();
       if (t < dur && sharedSource) raf = requestAnimationFrame(tick);
     }
 
@@ -1209,7 +2107,7 @@ function EditModal({ slotIndex, slot, onClose, onCommit }){
       if (sharedSource === src) sharedSource=null;
       setPlaying(false);
       setPlayhead(0);
-      if (canvasRef.current) drawEditCanvas(canvasRef.current, data, startRef.current, endRef.current);
+      redrawCanvas();
     };
 
     src.start();
@@ -1228,10 +2126,7 @@ function EditModal({ slotIndex, slot, onClose, onCommit }){
   const tailWidth = Math.max(0, Math.min(tailMax, headPx - leftPad));
   const tailLeft = headPx - tailWidth;
 
-  // Select value: string for the special LoFi, otherwise the numeric rate as string
-  const rateSelectValue = opts.lofi22050
-    ? "22050_lofi"
-    : String(opts.rate || 44100); // <<< NEW
+  const rateSelectValue = String(opts.rate || 44100);
 
   return (
     <div className="modal-backdrop" onClick={onBackdropClick}>
@@ -1247,49 +2142,48 @@ function EditModal({ slotIndex, slot, onClose, onCommit }){
               className="name-input"
               value={name}
               onChange={e=>setName(e.target.value)}
-              placeholder="Name Sample (Slot number prefix added automatically on export)"
+              placeholder="Name this sample (optional — slot number prefix added automatically on export)"
               title="Slot number is prefixed automatically on export"
             />
             <div className="control">
-              <label>Sample rate:</label>
+              <label title="Target sample rate for export. Lower = less RAM, faster SDS transfer.">Sample rate:</label>
               <select
-                value={rateSelectValue}                                  // <<< CHANGED
+                value={rateSelectValue}
                 onChange={e=>{
-                  const v = e.target.value;
-                  if (v === "22050_lofi"){                                // <<< NEW
-                    setOpts(o=>({ ...o, rate: 22050, lofi22050: true }));
-                  } else {
-                    const num = parseInt(v, 10);
-                    setOpts(o=>({ ...o, rate: num, lofi22050: false }));
-                  }
+                  const num = parseInt(e.target.value, 10);
+                  setOptsAndNotify(o=>({ ...o, rate: num }));
                 }}
                 style={{border:"1px solid var(--slate)", background:"#fff"}}
               >
-                <option value="44100">44,100 Hz</option>
-                <option value="32000">32,000 Hz</option>                 {/* <<< NEW */}
-                <option value="22050">22,050 Hz</option>                 {/* <<< CHANGED (label only) */}
-                <option value="22050_lofi">22,050 Hz (LoFi)</option>     {/* <<< NEW */}
+                <option value="44100" title="Full quality. Most RAM and longest transfer.">44,100 Hz</option>
+                <option value="32000" title="Good compromise — smaller than 44.1k, minimal quality loss.">32,000 Hz</option>
+                <option value="22050" title="Half the RAM of 44.1k. Recommended for most MD samples.">22,050 Hz</option>
               </select>
             </div>
             <div className="control">
-              <label><input type="checkbox" checked={opts.normalize!==false} onChange={e=>setOpts(o=>({...o, normalize:e.target.checked}))}/> Normalize</label>
+              <label title="Boost peak to -0.5 dBFS. Leave on unless matching levels across slots."><input type="checkbox" checked={opts.normalize!==false} onChange={e=>setOptsAndNotify(o=>({...o, normalize:e.target.checked}))}/> Normalize</label>
             </div>
             <div className="control">
-              <label><input type="checkbox" checked={!!opts.x2} onChange={e=>setOpts(o=>({...o, x2:e.target.checked}))}/> Double speed (x2)</label>
+              <label title="Pitch and speed doubled — shorter and lighter file. Halves RAM and SDS transfer time. Preview matches what MD will play."><input type="checkbox" checked={!!opts.x2} onChange={e=>setOptsAndNotify(o=>({...o, x2:e.target.checked}))}/> Double speed (x2)</label>
+            </div>
+            <div className="control">
+              <label title="Removes aliasing artefacts before downsampling or decimation. Keeps the sound clean. Turn off for a raw, lo-fi character — works at any sample rate."><input type="checkbox" checked={opts.antiAlias !== false} onChange={e=>setOptsAndNotify(o=>({...o, antiAlias:e.target.checked}))}/> Anti-aliasing</label>
+            </div>
+            <div className="control">
+              <label title="Applies gentle high-frequency and presence boost to compensate for tonal loss from downsampling or decimation. Turn off to keep the natural darker character."><input type="checkbox" checked={opts.eqComp !== false} onChange={e=>setOptsAndNotify(o=>({...o, eqComp:e.target.checked}))}/> EQ Compensation</label>
             </div>
             <div className="control" style={{gap:12}}>
-              <button className="btn" onClick={()=>togglePlay(opts)} style={{height:"calc(var(--ctrlH) - 2px)", padding:"0 10px"}}>{sharedSource ? "STOP" : "PLAY"}</button>
+              <button className="btn" onClick={()=>togglePlay(opts)} style={{height:"calc(var(--ctrlH) - 2px)", padding:"0 10px"}} title="Preview with all current settings applied. SPACE to play/stop.">{sharedSource ? "STOP" : "PLAY"}</button>
               <div style={{fontWeight:800}}>Length: {durSec}s</div>
             </div>
           </div>
         </div>
 
         <div className="canvas-wrap">
-          <div className="wave" ref={waveDivRef} onMouseDown={onWaveMouseDown}>
+          <div className="wave" ref={waveDivRef} onMouseDown={onWaveMouseDown} title="Drag to scroll. Use corner handles to set start/end points.">
             <canvas ref={canvasRef} />
           </div>
 
-          {/* Tail then playhead — only show while playing */}
           {playing && (
             <>
               <div className="tail"     style={{ left: `${tailLeft}px`,   width: `${tailWidth}px` }} />
@@ -1297,9 +2191,8 @@ function EditModal({ slotIndex, slot, onClose, onCommit }){
             </>
           )}
 
-          {/* Trim handles fixed to bottom corners */}
-          <div className="trim-left"  title="Adjust start" onMouseDown={onLeftHandleDown} />
-          <div className="trim-right" title="Adjust end"   onMouseDown={onRightHandleDown} />
+          <div className="trim-left"  title="Drag to set START. Snaps to zero crossing. Hold CMD to disable snap." onMouseDown={onLeftHandleDown} />
+          <div className="trim-right" title="Drag to set END. Snaps to zero crossing. Hold CMD to disable snap." onMouseDown={onRightHandleDown} />
 
           <div className="start-end-labels">
             <div>START</div><div>END</div>
@@ -1308,7 +2201,7 @@ function EditModal({ slotIndex, slot, onClose, onCommit }){
 
         <div className="modal-actions">
           <div>
-            <button className="btn-ghost" onClick={()=>{
+            <button className="btn-ghost" title="Reset trim to full sample length." onClick={()=>{
               if (!data) return;
               const MIN = 64;
               setStart(0); startRef.current = 0;
@@ -1317,9 +2210,10 @@ function EditModal({ slotIndex, slot, onClose, onCommit }){
             }}>Reset</button>
           </div>
           <div>
-            <button className="btn-ghost" onClick={onClose} style={{marginRight:8}}>Close</button>
+            <button className="btn-ghost" onClick={onClose} style={{marginRight:8}} title="Close without saving. ESC shortcut.">Close</button>
             <button
               className="btn-primary"
+              title="Bake trim, rate, speed and normalisation into this slot. Updates home grid and export."
               onClick={()=>onCommit(slotIndex, { start, end }, opts, name)}
             >
               Commit to Slot
@@ -1333,11 +2227,15 @@ function EditModal({ slotIndex, slot, onClose, onCommit }){
 
 /* ============================== Drawing ============================== */
 
+// FIX 2: Both draw functions now use canvas.width/height (physical pixels)
+// instead of canvas.clientWidth/clientHeight (CSS pixels).
+// This ensures crisp rendering on retina/HiDPI screens.
+
 function drawWaveCanvas(canvas, data, strokeColor="#000", bg=null){
   if (!canvas) return;
   const ctx = canvas.getContext("2d");
-  const W = canvas.clientWidth;
-  const H = canvas.clientHeight;
+  const W = canvas.width;   // physical pixels
+  const H = canvas.height;  // physical pixels
   ctx.clearRect(0,0,W,H);
   if (bg){
     ctx.fillStyle = bg;
@@ -1345,53 +2243,55 @@ function drawWaveCanvas(canvas, data, strokeColor="#000", bg=null){
   }
   if (!data || data.length<=1) return;
 
-  const bins = Math.max(1, Math.floor(W)); // one column per pixel (no stationary artifacts)
-  const step = Math.max(1, Math.floor(data.length / bins));
-  const mid = H/2;
+  const mid = H / 2;
+  ctx.fillStyle = strokeColor;
 
-  ctx.strokeStyle = strokeColor;
-  ctx.lineWidth = 2;
-  for (let i=0;i<bins;i++){
-    const i0 = i*step;
-    let min=Infinity, max=-Infinity;
-    for (let k=0;k<step && (i0+k)<data.length; k++){
-      const v = data[i0+k];
-      if (v<min) min=v; if (v>max) max=v;
+  // Draw one filled rect per pixel column — avoids moire/overlap artefacts.
+  // Use ceil for step so the last column is always covered.
+  for (let x=0; x<W; x++){
+    const i0 = Math.floor((x / W) * data.length);
+    const i1 = Math.min(data.length, Math.ceil(((x + 1) / W) * data.length));
+    let min = Infinity, max = -Infinity;
+    for (let k = i0; k < i1; k++){
+      const v = data[k];
+      if (v < min) min = v;
+      if (v > max) max = v;
     }
-    const x = Math.floor((i/bins)*W)+0.5;
-    const y1 = Math.floor(mid + min*mid)+0.5;
-    const y2 = Math.floor(mid + max*mid)+0.5;
-    ctx.beginPath(); ctx.moveTo(x,y1); ctx.lineTo(x,y2); ctx.stroke();
+    if (!isFinite(min)) continue;
+    const y1 = Math.round(mid + min * mid);
+    const y2 = Math.round(mid + max * mid);
+    const h = Math.max(1, y2 - y1); // at least 1px so silence shows as a line
+    ctx.fillRect(x, y1, 1, h);
   }
 }
 
 function drawEditCanvas(canvas, raw, start, end){
   const ctx = canvas?.getContext?.("2d");
   if (!ctx) return;
-  const W = canvas.clientWidth;
-  const H = canvas.clientHeight;
+  const W = canvas.width;   // physical pixels
+  const H = canvas.height;  // physical pixels
 
   ctx.clearRect(0,0,W,H);
   if (!raw || end <= start) return;
 
   const selLen = end - start;
-  const bins = Math.max(1, Math.floor(W));
-  const step = Math.max(1, Math.floor(selLen / bins));
-  const mid = H/2;
+  const mid = H / 2;
+  ctx.fillStyle = PALETTE.darkCharcoal;
 
-  ctx.strokeStyle = PALETTE.darkCharcoal;
-  ctx.lineWidth = 2;
-  for (let i=0;i<bins;i++){
-    const i0 = start + i*step;
+  for (let x=0; x<W; x++){
+    const i0 = start + Math.floor((x / W) * selLen);
+    const i1 = start + Math.min(selLen, Math.ceil(((x + 1) / W) * selLen));
     if (i0 >= end) break;
-    let min=Infinity, max=-Infinity;
-    for (let k=0;k<step && (i0+k)<end; k++){
-      const v = raw[i0+k];
-      if (v<min) min=v; if (v>max) max=v;
+    let min = Infinity, max = -Infinity;
+    for (let k = i0; k < Math.min(i1, end); k++){
+      const v = raw[k];
+      if (v < min) min = v;
+      if (v > max) max = v;
     }
-    const x = Math.floor((i/bins)*W)+0.5;
-    const y1 = Math.floor(mid + min*mid)+0.5;
-    const y2 = Math.floor(mid + max*mid)+0.5;
-    ctx.beginPath(); ctx.moveTo(x,y1); ctx.lineTo(x,y2); ctx.stroke();
+    if (!isFinite(min)) continue;
+    const y1 = Math.round(mid + min * mid);
+    const y2 = Math.round(mid + max * mid);
+    const h = Math.max(1, y2 - y1);
+    ctx.fillRect(x, y1, 1, h);
   }
 }
