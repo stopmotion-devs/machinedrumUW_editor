@@ -61,8 +61,8 @@ const CSS = `
     --slate: ${PALETTE.slate};
     --lcd: ${PALETTE.lcdOrange};
 
-    --title: 16px;
-    --sub: 12px;
+    --title: 18px;
+    --sub: 13px;
     --ram: 11px;
 
     --slotLabel: 11px;
@@ -115,7 +115,7 @@ const CSS = `
   .title .title-text{ display:inline-block; }
   .sub{ font-size:var(--sub); line-height:1.2; color:var(--slate); opacity:0.65; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; letter-spacing:.1px; }
   .ram{
-    width:clamp(200px, 22vw, 300px);
+    width:clamp(220px, 26vw, 340px);
     height:22px; background:var(--charcoal);
     position:relative; overflow:hidden; border-radius:4px;
     flex:0 0 auto;
@@ -155,6 +155,13 @@ const CSS = `
     display:grid;
     grid-template-rows: var(--slotHeadH) 1fr calc(var(--btnRowH) + 12px);
     min-width:0; min-height:0; overflow:hidden; border-radius:0;
+  }
+  .slot.oversize{
+    border-color: #C8860A;
+    border-width: 2px;
+  }
+  .slot.oversize .slot-head{
+    background: #C8860A;
   }
   .slot-head{
     background:var(--slate); color:#fff;
@@ -890,7 +897,27 @@ export default function App(){
       }
     }
 
-    return { mb: mb.toFixed(2), pct, transferStr };
+    // Per-slot byte counts for the oversize warning
+    // Equal share = total RAM / 48 slots
+    const equalShare = RAM_LIMIT_BYTES / 48;
+    const slotBytes = slots.map((s, i) => {
+      const opts = (pendingEdit && pendingEdit.index === i) ? pendingEdit.opts : s.opts;
+      let base = null, sr = 44100;
+      if (s.procData && s.procData.length) { base = s.procData; sr = s.procSR || 44100; }
+      else if (s.rawData && s.rawData.length) { base = s.rawData; sr = s.rawSR || 44100; }
+      else return 0;
+      let frames = base.length;
+      const effectiveRate = opts?.rate || sr;
+      if (opts?.x2) {
+        frames = Math.floor(frames / 2);
+        if (effectiveRate !== sr) frames = Math.floor(frames * (effectiveRate / (sr / 2)));
+      } else if (effectiveRate !== sr) {
+        frames = Math.floor(frames * (effectiveRate / sr));
+      }
+      return Math.ceil(frames * 1.5);
+    });
+
+    return { mb: mb.toFixed(2), pct, transferStr, slotBytes, equalShare };
   }, [slots, pendingEdit]);
 
   useEffect(()=>{
@@ -1025,6 +1052,52 @@ export default function App(){
     );
     return `${num}_${base}.wav`;
   }
+  // buildMdName(): generates the 4-character name shown on the MD screen.
+  // The Machinedrum displays exactly 4 ASCII chars for each ROM sample in KIT EDIT.
+  // Strategy: take the first meaningful word/abbreviation from the sample name,
+  // uppercase it, pad or truncate to exactly 4 chars.
+  // Examples: "Kick Drum" → "KICK", "909 Snare" → "SNRE" (fallback truncation),
+  // "Hi Hat" → "HIHT", "Clap" → "CLAP", "slot_01" → "S-01"
+  function buildMdName(i, slotObj) {
+    const raw = slotObj.name || slotObj.fileName || "";
+    const stripped = stripLeadingIndex(raw).trim();
+    if (!stripped) return `S${String(i + 1).padStart(3, "0")}`; // e.g. S001
+
+    // Remove extension if present
+    const noExt = stripped.replace(/\.[a-zA-Z0-9]{1,4}$/, "");
+
+    // Normalise: remove non-ASCII, collapse spaces
+    const clean = noExt
+      .normalize("NFKD")
+      .replace(/[^a-zA-Z0-9 ]/g, "")
+      .replace(/\s+/g, " ")
+      .trim()
+      .toUpperCase();
+
+    if (!clean) return `S${String(i + 1).padStart(3, "0")}`;
+
+    // Split into words
+    const words = clean.split(" ").filter(Boolean);
+
+    let name4 = "";
+    if (words.length === 1) {
+      // Single word: take first 4 chars
+      name4 = words[0].slice(0, 4);
+    } else if (words.length === 2) {
+      // Two words: take first 2 chars of each
+      name4 = (words[0].slice(0, 2) + words[1].slice(0, 2)).slice(0, 4);
+    } else {
+      // Three+ words: take first char of each word up to 4
+      name4 = words.map(w => w[0]).join("").slice(0, 4);
+      // If too short, pad with chars from first word
+      if (name4.length < 4) {
+        name4 = (name4 + words[0].slice(1)).slice(0, 4);
+      }
+    }
+
+    // Pad to exactly 4 chars with underscores if needed
+    return name4.padEnd(4, "_").slice(0, 4);
+  }
 
   async function exportSampleBank(){
     try{
@@ -1036,10 +1109,10 @@ export default function App(){
         let sr = s.rawSR || s.procSR || 44100;
 
         const wavName = buildFileName(i, s);
-        const sdsNameBase = sanitizeName(stripLeadingIndex(s.name || s.fileName || `slot_${String(i+1).padStart(2,"00")}`));
+        const mdName = buildMdName(i, s); // 4-char name shown on MD screen
         const slotNumber = i + 1;
 
-        return { i, data, sr, wavName, sdsNameBase, slotNumber };
+        return { i, data, sr, wavName, mdName, slotNumber };
       }).filter(Boolean);
 
       if (!items.length){
@@ -1058,6 +1131,7 @@ export default function App(){
         const syxBlob = sdsEncodeSample({
           float32: it.data,
           sampleRate: it.sr,
+          name: it.mdName,       // 4-char name displayed on MD screen in KIT EDIT
           slotNumber: it.slotNumber,
         });
         const syxFileName = it.wavName.replace(/\.wav$/i, ".syx");
@@ -1211,7 +1285,7 @@ export default function App(){
               <img
                 src="/MachinedrumLogo.png"
                 alt="Machinedrum logo"
-                style={{ height: "1.4em", width: "auto", verticalAlign: "middle" }}
+                style={{ height: "1.65em", width: "auto", verticalAlign: "middle" }}
               />
               <span className="title-text">&nbsp;SAMPLE EDITOR & BANK CREATOR</span>
             </div>
@@ -1220,25 +1294,23 @@ export default function App(){
             </div>
           </div>
           <div style={{display:"flex",alignItems:"center",gap:12,justifyContent:"flex-end"}}>
-            <div style={{display:"flex",flexDirection:"column",gap:4,alignItems:"flex-end"}}>
-              <div
-                className="ram"
-                aria-label="Machinedrum RAM usage"
-                title="MD sample RAM used. Stay under 2.5 MB or samples won't load."
-              >
-                <div className="fill" />
-                <div className="txt">RAM: {ram.mb} / 2.5 MB</div>
+            <div
+              className="ram"
+              aria-label="Machinedrum RAM usage"
+              title="MD sample RAM used. Stay under 2.5 MB or samples won't load."
+            >
+              <div className="fill" />
+              <div className="txt" style={{display:"flex", alignItems:"center", justifyContent:"center", gap:6, whiteSpace:"nowrap", overflow:"hidden", padding:"0 6px"}}>
+                <span>RAM: {ram.mb} / 2.5 MB</span>
+                {ram.transferStr && (
+                  <span
+                    style={{opacity:0.7, fontWeight:600, fontSize:"9px", letterSpacing:".2px", flexShrink:0}}
+                    title="Estimated SDS transfer time via SysEx Librarian + TM-1 (no turbo). Shorter samples or lower rates = faster transfer."
+                  >
+                    · {ram.transferStr}
+                  </span>
+                )}
               </div>
-              {ram.transferStr && (
-                <div style={{
-                  fontSize:"10px", fontWeight:600, color:"var(--slate)",
-                  opacity:0.7, letterSpacing:".3px", textAlign:"right"
-                }}
-                  title="Estimated SDS transfer time via SysEx Librarian + TM-1 (no turbo). Shorter samples or lower rates = faster transfer."
-                >
-                  {ram.transferStr} (no turbo)
-                </div>
-              )}
             </div>
             <button
               className="btn"
@@ -1263,6 +1335,7 @@ export default function App(){
               key={i}
               index={i}
               slot={slot}
+              oversize={ram.slotBytes && ram.slotBytes[i] > ram.equalShare}
               onLoad={(files)=>loadManyIntoSlots(i, files, setSlots, setBusy)}
               onEdit={()=>openEdit(i)}
               onPlay={()=>toggleSlotPlay(i)}
@@ -1301,7 +1374,7 @@ function BusyOverlay({ label, pct }){
 
 /* ============================== Home Slot ============================== */
 
-function HomeSlot({ index, slot, onLoad, onEdit, onPlay }){
+function HomeSlot({ index, slot, oversize, onLoad, onEdit, onPlay }){
   const num = String(index + 1).padStart(2, "0");
   const inputRef = useRef(null);
   const miniRef = useRef(null);
@@ -1364,7 +1437,12 @@ function HomeSlot({ index, slot, onLoad, onEdit, onPlay }){
   }
 
   return (
-    <div className="slot" onDragOver={e=>e.preventDefault()} onDrop={onDrop}>
+    <div
+      className={`slot${oversize ? " oversize" : ""}`}
+      onDragOver={e=>e.preventDefault()}
+      onDrop={onDrop}
+      title={oversize ? "This sample uses more than its equal share of MD RAM (2.5 MB ÷ 48 slots). Consider using a lower sample rate or double speed to reduce its size." : undefined}
+    >
       <div className="slot-head">SLOT #{num}</div>
 
       <div className="slot-body">
